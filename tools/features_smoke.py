@@ -152,6 +152,27 @@ def main():
         checks["y pulls the remote"] = code == 0
         with open(os.path.join(alpha, "settings.txt")) as f:
             checks["pull brought the remote version"] = "from other machine" in f.read()
+
+        # undo: a sync commits+pushes; `undo` reverts that commit and pushes
+        # the revert. Local folders stay untouched; the repo loses the line.
+        with open(os.path.join(alpha, "settings.txt"), "a") as f:
+            f.write("undo me\n")
+        code, text = run(home, ["--sync", "--yes"])
+        checks["sync before undo exits 0"] = code == 0
+        code, text = run(home, ["undo"], stdin_data="n\n")
+        checks["undo with n skips"] = "skipped" in text
+        code, text = run(home, ["undo", "--non-interactive"])
+        checks["undo refuses without yes"] = "refusing to undo" in text
+        code, text = run(home, ["undo", "--yes"])
+        checks["undo exits 0"] = code == 0
+        checks["undo reports the new commit"] = "annullato" in text
+        _, head_msg = git(bare, "log", "-1", "--format=%s")
+        checks["origin carries the revert"] = head_msg.startswith("Revert ")
+        repo_dir = os.path.join(home, ".local", "share", "dotmanager", "repo")
+        with open(os.path.join(repo_dir, "alpha", "settings.txt")) as f:
+            checks["repo lost the undone line"] = f.read() == "alpha file\nfrom other machine\n"
+        with open(os.path.join(alpha, "settings.txt")) as f:
+            checks["local untouched by undo"] = "undo me" in f.read()
     finally:
         for path in cleanup:
             shutil.rmtree(path, ignore_errors=True)

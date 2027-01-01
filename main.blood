@@ -31,6 +31,8 @@ pub struct CliFlags {
     pub update: bool,
     /// pull: alias of restore (repo back over the local folders).
     pub pull: bool,
+    /// undo: revert the last sync commit and push the revert.
+    pub undo: bool,
     /// --diff: per-file added/modified/removed preview before acting.
     pub diff: bool,
     /// audit: review deny-hidden paths and potential secrets before pushing.
@@ -55,7 +57,7 @@ pub struct CliFlags {
 pub const VERSION: str = "0.5.0"
 
 /// The help text; also shown after a usage error.
-pub const USAGE: str = "dotmanager — two-way dotfiles sync to a private repo\nUsage: dotmanager [update|pull|ui|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]\n\nActions (without one, dotmanager prints the status table and stops):\n  --status            show the status table only\n  --sync              push local folders to the repo\n  --restore           pull the repo back over the local folders (with backups)\n  --delete            remove sources from the repo (asks before each)\n  --setup             re-run the first-run wizard with the saved config\n  update              update this checkout from its public repo and rebuild\n  pull                alias of --restore\n  ui                  open the web ui in a browser and keep serving from\n                      this terminal (the printed URL is the fallback link)\n  log SOURCE          list the repo's commits for SOURCE, newest first, and\n                      restore any file from any of them\n  doctor              report the environment (git, gh, blood, config, repo)\n  completion SHELL    print a bash or zsh completion script\n\nOptions:\n  --dry-run           plan only; change nothing\n  --diff              per-file added/modified/removed preview\n  --audit             deny-hidden paths and potential secrets, before pushing\n  --yes, -y           confirm every prompt (required for actions with --non-interactive)\n  --quiet, -q         no spinner animation\n  --verbose, -v       list every denied path instead of a one-line summary\n  --non-interactive   never prompt (prompts become errors unless --yes)\n  --source NAME=PATH  add a source (repeatable; wins over the config)\n  --origin URL_OR_PATH push to this origin instead of creating one (a local\n                       bare repo works, which is how the tests run without GitHub)\n  -h, --help          this text\n  --version           version and exit\n"
+pub const USAGE: str = "dotmanager — two-way dotfiles sync to a private repo\nUsage: dotmanager [update|pull|undo|ui|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]\n\nActions (without one, dotmanager prints the status table and stops):\n  --status            show the status table only\n  --sync              push local folders to the repo\n  --restore           pull the repo back over the local folders (with backups)\n  --delete            remove sources from the repo (asks before each)\n  --setup             re-run the first-run wizard with the saved config\n  update              update this checkout from its public repo and rebuild\n  pull                alias of --restore\n  undo                revert the last sync commit and push the revert\n  ui                  open the web ui in a browser and keep serving from\n                      this terminal (the printed URL is the fallback link)\n  log SOURCE          list the repo's commits for SOURCE, newest first, and\n                      restore any file from any of them\n  doctor              report the environment (git, gh, blood, config, repo)\n  completion SHELL    print a bash or zsh completion script\n\nOptions:\n  --dry-run           plan only; change nothing\n  --diff              per-file added/modified/removed preview\n  --audit             deny-hidden paths and potential secrets, before pushing\n  --yes, -y           confirm every prompt (required for actions with --non-interactive)\n  --quiet, -q         no spinner animation\n  --verbose, -v       list every denied path instead of a one-line summary\n  --non-interactive   never prompt (prompts become errors unless --yes)\n  --source NAME=PATH  add a source (repeatable; wins over the config)\n  --origin URL_OR_PATH push to this origin instead of creating one (a local\n                       bare repo works, which is how the tests run without GitHub)\n  -h, --help          this text\n  --version           version and exit\n"
 
 /// Splits one `name=path` argument; the path may itself contain `=`.
 fn split_source_arg(val: str) -> Option<(str, str)> {
@@ -90,6 +92,7 @@ pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
     let verbose: bool = false
     let update: bool = false
     let pull: bool = false
+    let undo: bool = false
     let diff: bool = false
     let audit: bool = false
     let doctor: bool = false
@@ -152,6 +155,8 @@ pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
             origin = "${a[9..]}"
         } else if a == "pull" || a == "--pull" {
             pull = true
+        } else if a == "undo" || a == "--undo" {
+            undo = true
         } else if a == "doctor" {
             doctor = true
         } else if a == "audit" {
@@ -180,7 +185,7 @@ pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
         }
         i = i + 1
     }
-    .Ok(CliFlags { status, sync, restore, delete, setup, dry_run, yes, quiet, non_interactive, verbose, update, pull, diff, audit, doctor, completion, log_src, ui_serve, ui_open, sources, origin })
+    .Ok(CliFlags { status, sync, restore, delete, setup, dry_run, yes, quiet, non_interactive, verbose, update, pull, undo, diff, audit, doctor, completion, log_src, ui_serve, ui_open, sources, origin })
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +496,66 @@ fn do_restore(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { s
     if !flags.dry_run && touched.len() > 0 {
         merge_restored_state(touched)?
     }
+}
+
+/// Reverts the last sync commit: dotmanager's own commits carry the
+/// "dotmanager sync " prefix at the start of the subject, so the newest one
+/// is found with an anchored --grep (a "Revert ..." commit would not match,
+/// so an undo never becomes an undo-of-the-undo). The revert is a new
+/// commit — history is never rewritten — and it is pushed like any other
+/// change; a rejected push is reported, never forced. Local folders are
+/// untouched: after the revert they are newer again, which the next sync
+/// pushes back.
+fn do_undo(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let find: ToolResult = run_tool("git", ["log", "-n", "1", "--grep", "^dotmanager sync ", "--format=%H"], repo.dir, "", false)
+    if !tool_ok(find) {
+        fail DotError.Git { msg: "git log failed: ${first_line(find.stderr)}" }
+    }
+    let hash: str = find.stdout.trim()
+    if hash == "" {
+        out("nessun sync da annullare\n")?
+        return
+    }
+    let subject: ToolResult = run_tool("git", ["log", "-n", "1", "--format=%s", "${hash}"], repo.dir, "", false)
+    if !tool_ok(subject) {
+        fail DotError.Git { msg: "git log failed: ${first_line(subject.stderr)}" }
+    }
+    let st: ToolResult = run_tool("git", ["status", "--porcelain"], repo.dir, "", animate)
+    if !tool_ok(st) {
+        fail DotError.Git { msg: "git status failed: ${first_line(st.stderr)}" }
+    }
+    if st.stdout.trim() != "" {
+        fail DotError.Config { msg: "the working tree of ${repo.dir} has local changes; commit or stash them before undoing" }
+    }
+    out("ultimo sync: ${hash[0..8]} — ${subject.stdout.trim()}\n")?
+    if !flags.yes {
+        if flags.non_interactive {
+            out("refusing to undo without confirmation: rerun with --yes\n")?
+            return
+        }
+        let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+        match ask_line("undo questo sync? [y/N]: ", mut reader) {
+            .Some(a) => {
+                if a != "y" && a != "Y" && a != "yes" {
+                    out("skipped\n")?
+                    return
+                }
+            },
+            .None => return,
+        }
+    }
+    let rev: ToolResult = run_tool("git", ["revert", "--no-edit", "${hash}"], repo.dir, "reverting the last sync", animate)
+    if !tool_ok(rev) {
+        // A conflict leaves the clone mid-revert: put it back before saying
+        // anything, so a failed undo never leaves a half-done merge.
+        let abort: ToolResult = run_tool("git", ["revert", "--abort"], repo.dir, "", false)
+        let _ = abort
+        fail DotError.Git { msg: "il revert non si applica (conflitto con modifiche successive); il clone è tornato com'era" }
+    }
+    push_head(repo, animate)?
+    let new_head: str = head_commit(repo.dir, false)
+    out("annullato: nuovo commit ${new_head[0..8]} sul remoto. Le cartelle locali non si toccano: lo status mostrerà di nuovo 'local newer' finché il prossimo sync riporterà sul remoto ciò che il revert ha tolto\n")?
+    return
 }
 
 /// What one restored source produced: where it landed, the backup pushed
@@ -819,7 +884,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         if repo_has_content(repo) {
             out("the repo already has content\n")?
             if ask_restore_offer() {
-                let offer_flags: CliFlags = CliFlags { status: false, sync: false, restore: false, delete: false, setup: false, dry_run: false, yes: true, quiet: flags.quiet, non_interactive: false, verbose: flags.verbose, update: false, pull: false, diff: false, audit: false, doctor: false, completion: "", log_src: "", ui_serve: false, ui_open: false, sources: [], origin: "" }
+                let offer_flags: CliFlags = CliFlags { status: false, sync: false, restore: false, delete: false, setup: false, dry_run: false, yes: true, quiet: flags.quiet, non_interactive: false, verbose: flags.verbose, update: false, pull: false, undo: false, diff: false, audit: false, doctor: false, completion: "", log_src: "", ui_serve: false, ui_open: false, sources: [], origin: "" }
                 do_restore(done, repo, offer_flags, animate)?
             }
         }
@@ -843,6 +908,10 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     }
     if flags.log_src != "" {
         do_log(cfg, repo, "${flags.log_src}", flags.yes)?
+        return 0
+    }
+    if flags.undo {
+        do_undo(cfg, repo, flags, animate)?
         return 0
     }
     if flags.diff && !flags.sync && !flags.restore && !flags.delete && !flags.pull {
@@ -876,7 +945,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                             status: flags.status, sync: true, restore: flags.restore,
                             delete: flags.delete, setup: flags.setup, dry_run: flags.dry_run,
                             yes: true, quiet: flags.quiet, non_interactive: flags.non_interactive,
-                            verbose: flags.verbose, update: false, pull: false, diff: false,
+                            verbose: flags.verbose, update: false, pull: false, undo: false, diff: false,
                             audit: false, doctor: false, completion: "", log_src: "",
                             ui_serve: flags.ui_serve, ui_open: false,
                             sources: flags.sources.clone(), origin: "${flags.origin}",
@@ -907,7 +976,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                                 status: flags.status, sync: false, restore: true,
                                 delete: flags.delete, setup: flags.setup, dry_run: flags.dry_run,
                                 yes: true, quiet: flags.quiet, non_interactive: flags.non_interactive,
-                                verbose: flags.verbose, update: false, pull: false, diff: false,
+                                verbose: flags.verbose, update: false, pull: false, undo: false, diff: false,
                                 audit: false, doctor: false, completion: "", log_src: "",
                                 ui_serve: flags.ui_serve, ui_open: false,
                                 sources: flags.sources.clone(), origin: "${flags.origin}",
