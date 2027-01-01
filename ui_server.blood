@@ -239,6 +239,12 @@ button.danger-btn { background: transparent; color: rgb(248,81,73); border: 1px 
 button.danger-btn:hover { background: rgba(248,81,73,0.12); }
 .src-line { margin-top: 0.6rem; font-size: 0.92rem; }
 .src-name { font-weight: 600; }
+.diff-list { list-style: none; margin: 0.4rem 0 0.8rem; padding-left: 0.25rem; }
+.diff-list li { font-size: 0.88rem; padding: 0.05rem 0; }
+.d-add { color: rgb(88,214,110); font-weight: 700; }
+.d-mod { color: rgb(233,164,32); font-weight: 700; }
+.d-del { color: rgb(248,81,73); font-weight: 700; }
+.d-more { color: #8b949e; }
 .confirm-list { margin: 0.75rem 0 0; padding-left: 1.25rem; }
 .confirm-list li { margin: 0.25rem 0; font-size: 0.9rem; }
 pre.log { background: #0d1117; border: 1px solid #21262d; border-radius: 8px; padding: 0.9rem 1rem; margin: 0.5rem 0 0; overflow-x: auto; max-height: 320px; overflow-y: auto; font-family: ui-monospace, "SFMono-Regular", monospace; font-size: 0.82rem; line-height: 1.5; white-space: pre-wrap; color: #dee2e7; }
@@ -563,6 +569,48 @@ fn sync_confirm_page(d: UiDiff) -> http.Response {
                                 v.text(": ")
                                 v.span(class: "mono") { v => v.text("${total} file") }
                                 v.text(" (${s.added.len()} nuovi, ${s.modified.len()} modificati, ${s.removed.len()} rimossi)")
+                            }
+                            // The per-file preview the confirm page always
+                            // hinted at: what travels, marked like the CLI
+                            // diff, capped so a first sync of a big tree
+                            // stays readable.
+                            v.ul(class: "diff-list") { v =>
+                                let ai: u64 = 0
+                                while ai < s.added.len() && ai < 40 {
+                                    v.li { v =>
+                                        v.span(class: "d-add") { v => v.text("+") }
+                                        v.text(" ")
+                                        v.span(class: "mono fp") { v => v.text(s.added[ai]) }
+                                    }
+                                    ai = ai + 1
+                                }
+                                if s.added.len() > 40 {
+                                    v.li { v => v.span(class: "d-more") { v => v.text("…e altri ${s.added.len() - 40} aggiunti") } }
+                                }
+                                let mi: u64 = 0
+                                while mi < s.modified.len() && mi < 40 {
+                                    v.li { v =>
+                                        v.span(class: "d-mod") { v => v.text("~") }
+                                        v.text(" ")
+                                        v.span(class: "mono fp") { v => v.text(s.modified[mi]) }
+                                    }
+                                    mi = mi + 1
+                                }
+                                if s.modified.len() > 40 {
+                                    v.li { v => v.span(class: "d-more") { v => v.text("…e altri ${s.modified.len() - 40} modificati") } }
+                                }
+                                let ri: u64 = 0
+                                while ri < s.removed.len() && ri < 40 {
+                                    v.li { v =>
+                                        v.span(class: "d-del") { v => v.text("-") }
+                                        v.text(" ")
+                                        v.span(class: "mono fp") { v => v.text(s.removed[ri]) }
+                                    }
+                                    ri = ri + 1
+                                }
+                                if s.removed.len() > 40 {
+                                    v.li { v => v.span(class: "d-more") { v => v.text("…e altri ${s.removed.len() - 40} rimossi") } }
+                                }
                             }
                         }
                     }

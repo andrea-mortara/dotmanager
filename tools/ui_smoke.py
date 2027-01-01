@@ -202,6 +202,7 @@ def main():
         # real runs. The sync pushes the drift, the restore pulls it back. ---
         confirm = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/sync", timeout=20).read().decode()
         checks["sync confirm previews the drift"] = "alpha" in confirm and 'action="/sync/run"' in confirm
+        checks["sync confirm lists the file diff"] = 'class="d-mod"' in confirm and "settings.txt" in confirm
         pull_confirm = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/pull", timeout=15).read().decode()
         checks["pull confirm lists the folder"] = "alpha" in pull_confirm and 'action="/pull/run"' in pull_confirm
         req_evil = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/sync/run", data=b"",
