@@ -137,6 +137,15 @@ def main():
         checks["server prints the URL"] = f"http://127.0.0.1:{UI_PORT}/" in url_line
         checks["server listens on the configured port"] = wait_port(UI_PORT)
 
+        # --- the skeleton page: external stylesheet (the CSP forbids inline
+        # style), tap runtime script, no hand-written <style> block ---
+        page = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/", timeout=10).read().decode()
+        checks["page links the stylesheet"] = '<link rel="stylesheet" href="/ui.css">' in page
+        checks["page has no inline style"] = "<style" not in page
+        checks["page loads the tap runtime"] = "/assets/blood-tap" in page
+        css_resp = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/ui.css", timeout=10)
+        checks["stylesheet serves as text/css"] = css_resp.headers.get("Content-Type", "").startswith("text/css")
+
         # --- /api/state schema and fresh state right after the sync ---
         state = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
         checks["state has the version"] = re.fullmatch(r"\d+\.\d+\.\d+", state.get("version", "")) is not None
