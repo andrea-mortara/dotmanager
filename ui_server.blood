@@ -26,6 +26,7 @@ priv const RT_PULL_RUN: u32 = 9
 priv const RT_SOURCES: u32 = 10
 priv const RT_SOURCES_ADD: u32 = 11
 priv const RT_SOURCES_REMOVE: u32 = 12
+priv const RT_FAVICON: u32 = 13
 
 /// One source row of the state payload: what the status table shows, as JSON.
 @derive(std.Json)
@@ -139,6 +140,7 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
         b.add(.Get, "/sources", RT_SOURCES)?
         b.add(.Post, "/sources/add", RT_SOURCES_ADD)?
         b.add(.Post, "/sources/remove", RT_SOURCES_REMOVE)?
+        b.add(.Get, "/favicon.svg", RT_FAVICON)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -158,6 +160,7 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             RT_SOURCES => sources_handler(),
             RT_SOURCES_ADD => sources_add_handler(req),
             RT_SOURCES_REMOVE => sources_remove_handler(req),
+            RT_FAVICON => favicon_response(),
             _ => http.Response.status(404),
         }
     }
@@ -180,12 +183,12 @@ fn ui_css() -> str {
     return """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
-body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #0f1216; color: #dee2e7; line-height: 1.55; }
+body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: radial-gradient(1100px 520px at 50% -120px, #161c26 0%, #0f1216 62%) fixed, #0f1216; color: #dee2e7; line-height: 1.55; }
 .shell { max-width: 720px; margin: 0 auto; padding: 2rem 1.25rem; }
 .top { display: flex; align-items: baseline; gap: 0.75rem; padding-bottom: 1.25rem; border-bottom: 1px solid #21262d; }
-.brand { font-size: 1.3rem; font-weight: 700; color: rgb(233,164,32); }
+.brand { font-size: 1.3rem; font-weight: 700; color: rgb(233,164,32); text-shadow: 0 0 22px rgba(233,164,32,0.28); }
 .sub { color: #8b949e; font-size: 0.9rem; }
-.card { background: #161b22; border: 1px solid #21262d; border-radius: 12px; padding: 1.25rem 1.5rem; margin-top: 1.5rem; box-shadow: 0 4px 16px rgba(0,0,0,0.25); }
+.card { background: #161b22; border: 1px solid #21262d; border-radius: 12px; padding: 1.25rem 1.5rem; margin-top: 1.5rem; box-shadow: 0 10px 30px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.03); }
 h1 { margin: 0 0 0.5rem; font-size: 1.35rem; }
 .muted { color: #8b949e; margin: 0; }
 .api { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 1rem; }
@@ -203,12 +206,19 @@ h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
 .sources th { text-align: left; color: #8b949e; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; padding: 0.4rem 0.6rem; border-bottom: 1px solid #21262d; }
 .sources td { padding: 0.55rem 0.6rem; border-bottom: 1px solid #21262d; vertical-align: top; }
 .sources tr:last-child td { border-bottom: 0; }
+.sources tbody tr:hover td { background: rgba(255,255,255,0.03); }
+.sources td.num, .sources th.num { text-align: right; }
 .fp { color: #8b949e; font-size: 0.82rem; }
-.badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
-.badge-ok { background: rgba(88,214,110,0.15); color: rgb(88,214,110); }
-.badge-push { background: rgba(233,164,32,0.15); color: rgb(233,164,32); }
-.badge-pull { background: rgba(97,175,239,0.15); color: rgb(97,175,239); }
-.badge-warn { background: rgba(248,81,73,0.15); color: rgb(248,81,73); }
+.badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; white-space: nowrap; border: 1px solid transparent; }
+.badge-ok { background: rgba(88,214,110,0.15); color: rgb(88,214,110); border-color: rgba(88,214,110,0.35); }
+.badge-push { background: rgba(233,164,32,0.15); color: rgb(233,164,32); border-color: rgba(233,164,32,0.35); }
+.badge-pull { background: rgba(97,175,239,0.15); color: rgb(97,175,239); border-color: rgba(97,175,239,0.35); }
+.badge-warn { background: rgba(248,81,73,0.15); color: rgb(248,81,73); border-color: rgba(248,81,73,0.4); }
+.note { margin-top: 1rem; padding: 0.7rem 0.9rem; border-radius: 8px; font-size: 0.85rem; line-height: 1.5; }
+.note-warn { background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.28); color: #f2b9b3; }
+a.action-link:active, button.action-btn:active, button.copy:active { transform: scale(0.97); }
+:focus-visible { outline: 2px solid rgb(233,164,32); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 .actions { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-top: 1.25rem; align-items: center; }
 a.action-link, button.action-btn { display: inline-block; background: rgb(233,164,32); color: #1a140c; border: 0; border-radius: 8px; padding: 0.6rem 1.1rem; font-weight: 600; font-size: 0.95rem; font-family: inherit; text-decoration: none; cursor: pointer; transition: opacity 0.15s ease; }
 a.action-link:hover, button.action-btn:hover { opacity: 0.88; }
@@ -237,6 +247,14 @@ fn css_response() -> http.Response {
     return http.Response.text(200, ui_css()).with_content_type("text/css; charset=utf-8")
 }
 
+/// A small amber dot on the dark card: the favicon is the brand in one mark.
+priv const FAVICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#0f1216\"/><circle cx=\"32\" cy=\"32\" r=\"13\" fill=\"#e9a420\"/></svg>"
+
+/// GET /favicon.svg: the mark, same origin as the page.
+fn favicon_response() -> http.Response {
+    return http.Response.text(200, move FAVICON_SVG).with_content_type("image/svg+xml")
+}
+
 /// The shared page head: dark theme stylesheet plus the tap runtime script.
 fn ui_head() -> web.Head {
     return web.Head {
@@ -245,6 +263,8 @@ fn ui_head() -> web.Head {
         styles: ["/ui.css"],
         more: [
             web.Head.Tag.script(web.runtime.tap_url()),
+            web.Head.Tag { kind: "link", attrs: [("rel", "icon"), ("href", "/favicon.svg")], body: "" },
+            web.Head.Tag { kind: "meta", attrs: [("name", "theme-color"), ("content", "#0f1216")], body: "" },
         ],
     }
 }
@@ -259,6 +279,16 @@ fn state_badge(state: str) -> str {
         "badge-warn"
     } else {
         "badge-push"
+    }
+}
+
+/// The hover tip for a badge: "both changed" is the one state a human has to
+/// decide about, so it spells the choice out.
+fn state_tip(state: str) -> str {
+    if state == "both changed (choose direction)" {
+        "Local e remoto sono entrambi cambiati: «Sincronizza» fa vincere il locale, «Recupera» fa vincere il remoto"
+    } else {
+        ""
     }
 }
 
@@ -285,6 +315,14 @@ fn home_handler(api_url: str) -> http.Response needs { std.sys.Fs, std.sys.Env, 
 /// one table row per source, and the JSON API links with the copy action.
 /// Server-rendered with blood-web, no hand-written JS.
 fn home_response(st: UiState, api_url: str) -> http.Response {
+    // A "both changed" row needs an explanation next to the table: the badge
+    // alone asks for a decision the page has to make obvious.
+    let any_both: bool = false
+    for i in 0..st.sources.len() {
+        if st.sources[i].state == "both changed (choose direction)" {
+            any_both = true
+        }
+    }
     return web.http.page(ui_head(), .Tap) { v =>
         v.main(class: "shell") { v =>
             v.header(class: "top") { v =>
@@ -313,8 +351,8 @@ fn home_response(st: UiState, api_url: str) -> http.Response {
                             v.th { v => v.text("Nome") }
                             v.th { v => v.text("Percorso") }
                             v.th { v => v.text("Stato") }
-                            v.th { v => v.text("Locale") }
-                            v.th { v => v.text("Pushati") }
+                            v.th(class: "num") { v => v.text("Locale") }
+                            v.th(class: "num") { v => v.text("Pushati") }
                         }
                     }
                     v.tbody { v =>
@@ -324,12 +362,15 @@ fn home_response(st: UiState, api_url: str) -> http.Response {
                             v.tr { v =>
                                 v.td { v => v.text(row.name) }
                                 v.td { v => v.text(row.path) }
-                                v.td { v => v.span(class: badge_cls) { v => v.text(row.state) } }
-                                v.td { v => v.span(class: "mono fp") { v => v.text(fp_short(row.local_fp)) } }
-                                v.td { v => v.span(class: "mono fp") { v => v.text(fp_short(row.pushed_fp)) } }
+                                v.td { v => v.span(class: badge_cls, title: state_tip(row.state)) { v => v.text(row.state) } }
+                                v.td(class: "num") { v => v.span(class: "mono fp") { v => v.text(fp_short(row.local_fp)) } }
+                                v.td(class: "num") { v => v.span(class: "mono fp") { v => v.text(fp_short(row.pushed_fp)) } }
                             }
                         }
                     }
+                }
+                if any_both {
+                    v.div(class: "note note-warn") { v => v.text("Una o più sorgenti sono cambiate in entrambe le parti: dotmanager non fa merge — scegli la direzione con le Azioni: «Sincronizza» fa vincere il locale, «Recupera» fa vincere il remoto.") }
                 }
             }
             v.div(class: "card") { v =>
