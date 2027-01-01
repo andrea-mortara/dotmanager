@@ -362,6 +362,18 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
         out("nothing to sync\n")?
         return
     }
+    let outcome: PushOutcome = finish_sync(cfg, repo, manifest, state_entries, stamp)?
+    if outcome.committed {
+        out("committed and pushed ${outcome.changed_files} files (${outcome.commit})\n")?
+    } else {
+        out("nothing to commit; remote checked\n")?
+    }
+}
+
+/// The shared tail of a sync: manifest comparison and write, commit+push,
+/// state save. `do_sync` and the web job's final step both end here, so the
+/// two paths can never drift apart.
+pub fn finish_sync(cfg: Config, repo: Repo, manifest: Vec<(str, ManifestEntry)>, state_entries: Vec<(str, SourceState)>, stamp: str) -> PushOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
     // The manifest changes only when its content does: synced_at alone must
     // not create a commit every run.
     // An absent or damaged manifest compares as "no manifest": the fresh one
@@ -371,13 +383,11 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
     if !manifest_same_content(old, manifest) {
         write_manifest(repo, manifest)?
     }
-    let outcome: PushOutcome = stage_commit_push(cfg, repo, "dotmanager sync ${stamp}", animate)?
-    if outcome.committed {
-        out("committed and pushed ${outcome.changed_files} files (${outcome.commit})\n")?
-    } else {
-        out("nothing to commit; remote checked\n")?
-    }
-    let _ = save_state(StateFile { entries: state_entries })?
+    let outcome: PushOutcome = stage_commit_push(cfg, repo, "dotmanager sync ${stamp}", false)?
+    // An explicit clone: the parameter is a read borrow and the state file
+    // takes its own copy of the entries.
+    let _ = save_state(StateFile { entries: state_entries.clone() })?
+    return outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -461,37 +471,68 @@ fn do_restore(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { s
             out("would restore ${name} from the repo (the current folder becomes a backup)\n")?
             continue
         }
-        // The local destination comes from the config; a repo folder without
-        // a configured path is skipped rather than guessed at.
-        match source_path_of(cfg, name) {
+        match restore_source(cfg, name, stamp, now_s, keep)? {
             .None => {
                 out("skip ${name}: no local path configured for it (add it with --setup)\n")?
                 continue
             },
-            .Some(p) => {
-                let local: str = expand_home(p)?
-                // A missing folder needs no backup; an existing one moves aside.
-                let backup: Option<str> = move_to_backup(local, name, stamp)?
-                if backup.is_some() {
-                    out("backed up ${local} -> ${backup ?? ""}\n")?
+            .Some(done) => {
+                if done.backup.is_some() {
+                    out("backed up ${done.local} -> ${done.backup ?? ""}\n")?
                 }
-                let copied: u64 = restore_into("${repo.dir}/${name}", local)?
-                out("restored ${name}: ${copied} files\n")?
-                prune_backups(name, keep)?
-                let fp: str = folder_fingerprint("${repo.dir}/${name}", DEFAULT_DENY, [])?
-                touched.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
+                out("restored ${name}: ${done.copied} files\n")?
+                touched.push(done.entry)
             },
         }
     }
     if !flags.dry_run && touched.len() > 0 {
-        // Merge with whatever the state file already holds.
-        let old: StateFile = load_state()?
-        let entries: Vec<(str, SourceState)> = old.entries
-        for (n, s) in touched {
-            entries = replace_or_push(entries, n, s.clone())
-        }
-        let _ = save_state(StateFile { entries })?
+        merge_restored_state(touched)?
     }
+}
+
+/// What one restored source produced: where it landed, the backup pushed
+/// aside, how many files came back and the state entry to merge.
+pub struct RestoreDone {
+    pub name: str,
+    pub local: str,
+    pub backup: Option<str>,
+    pub copied: u64,
+    pub entry: (str, SourceState),
+}
+
+/// Restores one source folder from the repo: the local folder moves aside as
+/// a backup, the repo copy lands in place, old backups get pruned. `None`
+/// when the config has no path for the name — skipping beats guessing.
+pub fn restore_source(cfg: Config, name: str, stamp: str, now_s: str, keep: u64) -> Option<RestoreDone> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { DotError } {
+    match source_path_of(cfg, name) {
+        .None => .None,
+        .Some(p) => {
+            let local: str = expand_home(p)?
+            let rdir: str = repo_dir()?
+            // A missing folder needs no backup; an existing one moves aside.
+            let backup: Option<str> = move_to_backup(local, name, stamp)?
+            let copied: u64 = restore_into("${rdir}/${name}", local)?
+            prune_backups(name, keep)?
+            let fp: str = folder_fingerprint("${rdir}/${name}", DEFAULT_DENY, [])?
+            .Some(RestoreDone {
+                name: "${name}",
+                local,
+                backup,
+                copied,
+                entry: ("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }),
+            })
+        },
+    }
+}
+
+/// Merges restored entries into the state file, keeping whatever it holds.
+pub fn merge_restored_state(touched: Vec<(str, SourceState)>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let old: StateFile = load_state()?
+    let entries: Vec<(str, SourceState)> = old.entries
+    for (n, s) in touched {
+        entries = replace_or_push(entries, n, s.clone())
+    }
+    let _ = save_state(StateFile { entries })?
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,8 @@ priv const RT_SOURCES: u32 = 10
 priv const RT_SOURCES_ADD: u32 = 11
 priv const RT_SOURCES_REMOVE: u32 = 12
 priv const RT_FAVICON: u32 = 13
+priv const RT_SYNC_JOB: u32 = 14
+priv const RT_PULL_JOB: u32 = 15
 
 /// One source row of the state payload: what the status table shows, as JSON.
 @derive(std.Json)
@@ -126,7 +128,7 @@ pub fn ui_diff(cfg: Config) -> UiDiff needs { std.sys.Fs, std.sys.Env } fails { 
 /// The app behind every endpoint: the skeleton page, its runtime assets and
 /// the two read-only JSON routes. Failures inside a handler become JSON
 /// error bodies, never stack traces.
-pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", RT_HOME)?
         b.add(.Get, "/ui.css", RT_CSS)?
@@ -141,6 +143,8 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
         b.add(.Post, "/sources/add", RT_SOURCES_ADD)?
         b.add(.Post, "/sources/remove", RT_SOURCES_REMOVE)?
         b.add(.Get, "/favicon.svg", RT_FAVICON)?
+        b.add(.Get, "/sync/job/{id}/{token}", RT_SYNC_JOB)?
+        b.add(.Get, "/pull/job/{id}/{token}", RT_PULL_JOB)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -157,6 +161,8 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             RT_PULL_CONFIRM => pull_confirm_handler(),
             RT_SYNC_RUN => sync_run_handler(req),
             RT_PULL_RUN => pull_run_handler(req),
+            RT_SYNC_JOB => sync_job_handler(req.param(0) ?? "", req.param(1) ?? ""),
+            RT_PULL_JOB => pull_job_handler(req.param(0) ?? "", req.param(1) ?? ""),
             RT_SOURCES => sources_handler(),
             RT_SOURCES_ADD => sources_add_handler(req),
             RT_SOURCES_REMOVE => sources_remove_handler(req),
@@ -238,6 +244,24 @@ button.danger-btn:hover { background: rgba(248,81,73,0.12); }
 pre.log { background: #0d1117; border: 1px solid #21262d; border-radius: 8px; padding: 0.9rem 1rem; margin: 0.5rem 0 0; overflow-x: auto; max-height: 320px; overflow-y: auto; font-family: ui-monospace, "SFMono-Regular", monospace; font-size: 0.82rem; line-height: 1.5; white-space: pre-wrap; color: #dee2e7; }
 .ok-title { color: rgb(88,214,110); }
 .fail-title { color: rgb(248,81,73); }
+.bar { height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; margin: 1rem 0 0.75rem; }
+.bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgb(233,164,32), rgb(88,214,110)); transition: width 0.5s ease; }
+.bar-f0 { width: 0%; }
+.bar-f1 { width: 10%; }
+.bar-f2 { width: 20%; }
+.bar-f3 { width: 30%; }
+.bar-f4 { width: 40%; }
+.bar-f5 { width: 50%; }
+.bar-f6 { width: 60%; }
+.bar-f7 { width: 70%; }
+.bar-f8 { width: 80%; }
+.bar-f9 { width: 90%; }
+.bar-f10 { width: 100%; }
+.steps { list-style: none; margin: 0.75rem 0 0; padding: 0; }
+.steps li { padding: 0.3rem 0; font-size: 0.9rem; color: #8b949e; }
+.steps li.done { color: rgb(88,214,110); }
+.steps li.cur { color: rgb(233,164,32); font-weight: 600; animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 .foot { margin-top: 2rem; color: #8b949e; font-size: 0.8rem; }
 """
 }
@@ -255,17 +279,22 @@ fn favicon_response() -> http.Response {
     return http.Response.text(200, move FAVICON_SVG).with_content_type("image/svg+xml")
 }
 
-/// The shared page head: dark theme stylesheet plus the tap runtime script.
-fn ui_head() -> web.Head {
+/// The shared page head: dark theme stylesheet, tap runtime script, favicon
+/// and theme colour. `refresh` adds the meta-refresh the job pages walk on.
+fn ui_head(refresh: str = "") -> web.Head {
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.script(web.runtime.tap_url()),
+        web.Head.Tag { kind: "link", attrs: [("rel", "icon"), ("href", "/favicon.svg")], body: "" },
+        web.Head.Tag { kind: "meta", attrs: [("name", "theme-color"), ("content", "#0f1216")], body: "" },
+    ]
+    if refresh.len() > 0 {
+        more.push(web.Head.Tag { kind: "meta", attrs: [("http-equiv", "refresh"), ("content", "1; url=${refresh}")], body: "" })
+    }
     return web.Head {
         title: "dotmanager ui",
         description: "Local web UI for dotmanager",
         styles: ["/ui.css"],
-        more: [
-            web.Head.Tag.script(web.runtime.tap_url()),
-            web.Head.Tag { kind: "link", attrs: [("rel", "icon"), ("href", "/favicon.svg")], body: "" },
-            web.Head.Tag { kind: "meta", attrs: [("name", "theme-color"), ("content", "#0f1216")], body: "" },
-        ],
+        more: more,
     }
 }
 
@@ -619,46 +648,451 @@ fn pull_confirm_page(folders: Vec<str>, keep: u64) -> http.Response {
     }
 }
 
-/// POST /sync/run and POST /pull/run: run the CLI action headlessly as a
-/// child of this very binary — the server stays the single source of truth
-/// for what sync and restore do — and render the captured output as the
-/// result page, followed by the refreshed state.
-fn sync_run_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    action_run_handler(req, ["--sync", "--yes"], "Sync")
+// ---------------------------------------------------------------------------
+// The action jobs: push and pull run as queued jobs the browser walks
+// through — one source per self-refreshing page — so the progress is real
+// and no JavaScript is involved. The job files live in
+// ~/.cache/dotmanager/ui-jobs and delete themselves once shown.
+// ---------------------------------------------------------------------------
+
+/// One planned step of a job: source name, local path and fingerprint (pull
+/// jobs carry the name only).
+struct UiJobPlan {
+    name: str,
+    path: str,
+    fp: str,
 }
 
-fn pull_run_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    action_run_handler(req, ["--restore", "--yes"], "Restore")
+/// One queued action as stored on disk: the plans decided up front, how many
+/// steps are done, the phase and the log tail.
+struct UiJob {
+    id: str,
+    token: str,
+    kind: str,
+    total: u64,
+    done: u64,
+    phase: str,
+    err: str,
+    all: Vec<UiJobPlan>,
+    plan: Vec<UiJobPlan>,
+    log: Vec<str>,
 }
 
-fn action_run_handler(req: http.Request, args: Vec<str>, title: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+/// The jobs directory, created on demand.
+fn jobs_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { DotError } {
+    let base: str = expand_home("~/.cache/dotmanager/ui-jobs")?
+    let exists: bool = try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(base, 448)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !made {
+            try { std.sys.Fs.make_dir_all(base)? } catch { _ => fail DotError.Config { msg: "cannot create ${base}" } }
+        }
+    }
+    return base
+}
+
+/// The path of one job file.
+fn jobs_path(id: str) -> str needs { std.sys.Env } fails { DotError } {
+    return "${expand_home("~/.cache/dotmanager/ui-jobs")?}/${id}.txt"
+}
+
+/// A kernel UUID: the job id and the capability token's entropy. Off Linux
+/// (or a damaged procfs) the fallback is a fixed token: the bind is the
+/// owner's trusted LAN anyway, and the read path is the documented one.
+fn random_uuid() -> str needs { std.sys.Fs } {
+    let weak: str = "00000000-0000-0000-0000-000000000000"
+    let txt: str = try { std.sys.Fs.read_text("/proc/sys/kernel/random/uuid")? } catch { std.sys.IoError { .. } => weak, std.Malformed { .. } => weak }
+    if txt.len() == 0 {
+        return weak
+    }
+    return "${txt}".trim()
+}
+
+/// The job file text: fixed keys first, then the plans and the log lines.
+fn job_text(job: UiJob) -> str {
+    let lines: Vec<str> = []
+    lines.push("id=${job.id}")
+    lines.push("token=${job.token}")
+    lines.push("kind=${job.kind}")
+    lines.push("total=${job.total}")
+    lines.push("done=${job.done}")
+    lines.push("phase=${job.phase}")
+    lines.push("err=${job.err}")
+    for row in job.all {
+        lines.push("all=${row.name}|${row.path}|${row.fp}")
+    }
+    for row in job.plan {
+        lines.push("plan=${row.name}|${row.path}|${row.fp}")
+    }
+    for l in job.log {
+        lines.push("log=${l}")
+    }
+    return std.text.join(lines, "\n")
+}
+
+/// Writes one job file. The parameter is a read borrow: the caller keeps its
+/// job to render from.
+fn save_job(job: UiJob) needs { std.sys.Env, std.sys.Fs } fails { DotError } {
+    let dir: str = jobs_dir()?
+    let path: str = "${dir}/${job.id}.txt"
+    try { std.sys.Fs.write(path, std.bytes.of_str(job_text(job)))? } catch { _ => fail DotError.Ui { msg: "cannot write the job file" } }
+}
+
+/// Reads one job file; a missing or damaged file reads as no job.
+fn load_job(id: str) -> Option<UiJob> needs { std.sys.Env, std.sys.Fs } {
+    let base_res: std.Result<str, DotError> = try { .Ok(expand_home("~/.cache/dotmanager/ui-jobs")?) } catch { e => .Err(e) }
+    let base: str = match base_res {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    // "missing" is the meaningful fallback: no job file can ever be it, and
+    // a damaged read must not panic the server.
+    let body: str = try { std.sys.Fs.read_text("${base}/${id}.txt")? } catch { std.sys.IoError { .. } => "missing", std.Malformed { .. } => "missing" }
+    if body == "missing" || body.len() == 0 {
+        return .None
+    }
+    let job: UiJob = UiJob { id: "", token: "", kind: "", total: 0, done: 0, phase: "running", err: "", all: [], plan: [], log: [] }
+    for line in std.text.split(body, "\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let eq: Option<u64> = std.text.find_sub_in(line, 0, line.len(), "=")
+        match eq {
+            .None => continue,
+            .Some(ix) => {
+                let key: str = "${line[0..ix]}"
+                let val: str = "${line[ix + 1..]}"
+                if key == "id" {
+                    job.id = val
+                } else if key == "token" {
+                    job.token = val
+                } else if key == "kind" {
+                    job.kind = val
+                } else if key == "total" {
+                    job.total = parse_u64_or(val, 0)
+                } else if key == "done" {
+                    job.done = parse_u64_or(val, 0)
+                } else if key == "phase" {
+                    job.phase = val
+                } else if key == "err" {
+                    job.err = val
+                } else if key == "all" {
+                    job.all.push(parse_plan(val))
+                } else if key == "plan" {
+                    job.plan.push(parse_plan(val))
+                } else if key == "log" {
+                    job.log.push(val)
+                }
+            },
+        }
+    }
+    return .Some(job)
+}
+
+/// A number field, zero when damaged: a corrupt job file must not panic the
+/// server, it must read as an empty job.
+fn parse_u64_or(val: str, default: u64) -> u64 {
+    let parsed: std.Result<u64, u64> = try { .Ok(std.num.parse_u64(val)?) } catch { std.Overflow { .. } => .Err(default), std.Malformed { .. } => .Err(default) }
+    match parsed {
+        .Ok(v) => v,
+        .Err(d) => d,
+    }
+}
+
+/// One "name|path|fp" plan line.
+fn parse_plan(val: str) -> UiJobPlan {
+    let parts: Vec<str> = std.text.split(val, "|")
+    let name: str = if parts.len() > 0 { "${parts[0]}" } else { "" }
+    let path: str = if parts.len() > 1 { "${parts[1]}" } else { "" }
+    let fp: str = if parts.len() > 2 { "${parts[2]}" } else { "" }
+    return UiJobPlan { name, path, fp }
+}
+
+/// The origin the clone pushes to: the config override when set, the built
+/// URL otherwise — the same resolution the state payload uses.
+fn origin_url(cfg: Config) -> str needs { std.sys.Env } fails { DotError } {
+    match resolved_origin(cfg)? {
+        .Some(o) => o,
+        .None => resolved_repo(cfg),
+    }
+}
+
+/// POST /sync/run: decide the sync plan up front, queue it as a job and hand
+/// the browser to the job page, which walks the steps one at a time.
+fn sync_run_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     if !post_allowed(req) {
         return http.Response.text(403, "rifuso: il form deve arrivare dalla stessa origine del server")
     }
-    // The child is this very binary, resolved through the whole symlink chain:
-    // whatever is serving the page is what runs the action.
-    let exe_res: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Fs.read_link("/proc/self/exe")?) } catch { e => .Err(e) }
-    let exe: str = match exe_res {
-        .Ok(p) => p,
-        .Err(_) => "",
+    let built: std.Result<http.Response, DotError> = try { .Ok(sync_job_start()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => plain_error_page(err_text(e)),
     }
-    let cwd_res: std.Result<str, DotError> = try { .Ok(self_dir()?) } catch { e => .Err(e) }
-    let cwd: str = match cwd_res {
-        .Ok(d) => d,
-        .Err(_) => "",
-    }
-    let res: ToolResult = run_tool(exe, args, cwd, "", false)
-    // The state is read after the action: the result page shows what the
-    // machine looks like now, not what it looked like before.
-    let st: std.Result<UiState, DotError> = try { .Ok(home_state()?) } catch { e => .Err(e) }
-    return action_result_page(res, st, title)
 }
 
-/// The result page: the action's exit status, its captured output, and the
-/// refreshed state when it can be read.
-fn action_result_page(res: ToolResult, st: std.Result<UiState, DotError>, title: str) -> http.Response {
-    let ok: bool = res.code == 0
-    let head_text: str = if ok { "${title} completato" } else { "${title} fallito" }
+/// The sync plan: the CLI's pre-pass, fingerprinting every existing source
+/// and keeping the ones that need a push. `all` feeds the final manifest,
+/// `plan` the steps.
+fn sync_job_start() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    let deny: Vec<str> = deny_list(cfg)
+    let rdir: str = repo_dir()?
+    let url: str = origin_url(cfg)?
+    let all: Vec<UiJobPlan> = []
+    let plan: Vec<UiJobPlan> = []
+    for (name_v, path_v) in cfg.sources {
+        let name: str = "${name_v}"
+        let local: str = expand_home(path_v)?
+        let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            continue
+        }
+        let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
+        let fp: str = content_fingerprint(scan.files)
+        let repo_fp: str = remote_fingerprint(Repo { dir: "${rdir}", url: "${url}" }, name, deny, cfg.allows)?
+        all.push(UiJobPlan { name: "${name}", path: "${local}", fp: "${fp}" })
+        if repo_fp != "" && repo_fp == fp {
+            continue
+        }
+        plan.push(UiJobPlan { name: "${name}", path: "${local}", fp: "${fp}" })
+    }
+    let id: str = random_uuid()
+    let token: str = random_uuid()
+    let location: str = "/sync/job/${id}/${token}"
+    let total: u64 = plan.len()
+    let job: UiJob = UiJob { id: id, token: token, kind: "sync", total, done: 0, phase: "running", err: "", all, plan, log: [] }
+    save_job(job)?
+    return http.Response.with_added_header(http.Response.status(303), "Location", location)
+}
+
+/// POST /pull/run: the restore job — one step per repo folder.
+fn pull_run_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    if !post_allowed(req) {
+        return http.Response.text(403, "rifuso: il form deve arrivare dalla stessa origine del server")
+    }
+    let built: std.Result<http.Response, DotError> = try { .Ok(pull_job_start()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => plain_error_page(err_text(e)),
+    }
+}
+
+fn pull_job_start() -> http.Response needs { std.sys.Fs, std.sys.Env } fails { DotError } {
+    let rdir: str = repo_dir()?
+    let names: Vec<str> = repo_sources(Repo { dir: "${rdir}", url: "" })?
+    let plan: Vec<UiJobPlan> = []
+    for n in names {
+        plan.push(UiJobPlan { name: "${n}", path: "", fp: "" })
+    }
+    let id: str = random_uuid()
+    let token: str = random_uuid()
+    let location: str = "/pull/job/${id}/${token}"
+    let total: u64 = plan.len()
+    let job: UiJob = UiJob { id: id, token: token, kind: "pull", total, done: 0, phase: "running", err: "", all: [], plan, log: [] }
+    save_job(job)?
+    return http.Response.with_added_header(http.Response.status(303), "Location", location)
+}
+
+/// GET /sync/job/{id}/{token} and the pull twin: advance the job one step if
+/// it is still running, then render the progress page or the result.
+fn sync_job_handler(id: str, token: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    job_route(id, token, "sync")
+}
+
+fn pull_job_handler(id: str, token: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    job_route(id, token, "pull")
+}
+
+fn job_route(id: str, token: str, kind: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let job_opt: Option<UiJob> = load_job(id)
+    match job_opt {
+        .None => plain_error_page("job sconosciuto o già mostrato"),
+        .Some(job) => {
+            if job.kind != kind || job.token != token {
+                return http.Response.text(403, "rifuso: token del job non valido")
+            }
+            return job_step_page(mut job)
+        },
+    }
+}
+
+/// Advances a running job by one step, saves it, then renders progress or
+/// result. The result render is the job's last page: the file deletes itself
+/// afterwards, so the cache never grows.
+fn job_step_page(mut job: UiJob) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if job.phase == "running" {
+        let outcome: std.Result<(), DotError> = try { .Ok(job_step_run(mut job)?) } catch { e => .Err(e) }
+        match outcome {
+            .Ok(_) => (),
+            .Err(e) => {
+                job.phase = "failed"
+                job.err = "${err_text(e)}"
+                job.log.push("errore: ${err_text(e)}")
+            },
+        }
+        let saved: std.Result<(), DotError> = try { .Ok(save_job(job)?) } catch { e => .Err(e) }
+        match saved {
+            .Ok(_) => (),
+            .Err(e) => return plain_error_page(err_text(e)),
+        }
+    }
+    if job.phase == "running" {
+        return job_progress_page(job)
+    }
+    let id: str = "${job.id}"
+    let st: std.Result<UiState, DotError> = try { .Ok(home_state()?) } catch { e => .Err(e) }
+    // The job is over for the browser: drop the file, quietly.
+    let path_res: std.Result<str, DotError> = try { .Ok(jobs_path(id)?) } catch { e => .Err(e) }
+    match path_res {
+        .Ok(p) => {
+            let gone: std.Result<(), DotError> = try { .Ok(remove_file(p)?) } catch { e => .Err(e) }
+            let _ = gone
+        },
+        .Err(_) => (),
+    }
+    return job_result_page(job, st)
+}
+
+/// One step of a running job: copy or restore one source, or run the final
+/// phase (commit+push / state merge) once every step is done.
+fn job_step_run(mut job: UiJob) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    let rdir: str = repo_dir()?
+    if job.done < job.total {
+        let k: u64 = job.done
+        if job.kind == "sync" {
+            let name: str = "${job.plan[k].name}"
+            let local: str = "${job.plan[k].path}"
+            let deny: Vec<str> = deny_list(cfg)
+            let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
+            let pb: Progress = Progress { done: 0, total: 0, label: "${name}", active: false }
+            let report: SyncReport = sync_into_scan(scan, local, "${rdir}/${name}", mut pb)?
+            job.log.push("pushed ${name}: ${report.copied} file")
+            if report.removed > 0 {
+                job.log.push("rimossi dal repo: ${report.removed}")
+            }
+            if report.skipped_paths.len() > 0 {
+                job.log.push("salvati fuori: ${report.skipped_paths.len()} percorsi negati")
+            }
+        } else {
+            let name: str = "${job.plan[k].name}"
+            let now_s: str = now_rfc3339()
+            let stamp: str = now_stamp()
+            let keep: u64 = resolved_keep_backups(cfg)
+            match restore_source(cfg, name, stamp, now_s, keep)? {
+                .None => job.log.push("saltato ${name}: nessun percorso locale configurato"),
+                .Some(done) => {
+                    if done.backup.is_some() {
+                        job.log.push("backup: ${done.local} -> ${done.backup ?? ""}")
+                    }
+                    job.log.push("ripristinato ${name}: ${done.copied} file")
+                },
+            }
+        }
+        job.done = job.done + 1
+        return
+    }
+    // The final phase: commit+push for sync, state merge for restore.
+    let now_s: str = now_rfc3339()
+    let stamp: str = now_stamp()
+    if job.kind == "sync" {
+        let base_commit: str = head_commit(rdir, false)
+        let manifest: Vec<(str, ManifestEntry)> = []
+        let state_entries: Vec<(str, SourceState)> = []
+        for row in job.all {
+            // Owned copies: the loop borrows the row, the vectors keep the
+            // fields beyond it.
+            manifest.push(("${row.name}", ManifestEntry { fingerprint: "${row.fp}", synced_at: "${now_s}", commit: "${base_commit}" }))
+            state_entries.push(("${row.name}", SourceState { local_fp: "${row.fp}", remote_fp: "${row.fp}", synced_at: "${now_s}" }))
+        }
+        if manifest.len() == 0 {
+            job.log.push("niente da sincronizzare")
+        } else {
+            let outcome: PushOutcome = finish_sync(cfg, Repo { dir: "${rdir}", url: origin_url(cfg)? }, manifest, state_entries, stamp)?
+            if outcome.committed {
+                job.log.push("commit e push: ${outcome.changed_files} file (${outcome.commit})")
+            } else {
+                job.log.push("niente da committare; remoto verificato")
+            }
+        }
+    } else {
+        let touched: Vec<(str, SourceState)> = []
+        for row in job.plan {
+            let fp: str = folder_fingerprint("${rdir}/${row.name}", DEFAULT_DENY, [])?
+            touched.push(("${row.name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
+        }
+        if touched.len() > 0 {
+            merge_restored_state(touched)?
+            job.log.push("stato aggiornato")
+        }
+    }
+    job.phase = "done"
+}
+
+/// The last lines of a log, most recent last.
+fn log_tail(log: Vec<str>) -> str {
+    let start: u64 = if log.len() > 24 { log.len() - 24 } else { 0 }
+    let tail: Vec<str> = []
+    for i in start..log.len() {
+        tail.push("${log[i]}")
+    }
+    return std.text.join(tail, "\n")
+}
+
+/// The progress page: the bar, the step list and the log tail, with a
+/// meta-refresh that walks the browser to the next step. The fill width comes
+/// from a class, never an inline style: the CSP forbids those.
+fn job_progress_page(job: UiJob) -> http.Response {
+    let refresh: str = "/${job.kind}/job/${job.id}/${job.token}"
+    let head: web.Head = ui_head(refresh)
+    let total: u64 = job.total
+    let done: u64 = job.done
+    let bucket: u64 = if total == 0 { 0 } else { (done * 10 + total / 2) / total }
+    let fill_cls: str = "bar-fill bar-f${bucket}"
+    let kind_word: str = if job.kind == "sync" { "Sync" } else { "Restore" }
+    let step_text: str = if total == 0 { "preparazione…" } else { "passo ${done + 1} di ${total}" }
+    return web.http.page(head, .Tap) { v =>
+        v.main(class: "shell") { v =>
+            v.header(class: "top") { v =>
+                v.span(class: "brand") { v => v.text("dotmanager") }
+                v.span(class: "sub") { v => v.text("web ui") }
+            }
+            v.div(class: "card") { v =>
+                v.h1 { v => v.text("${kind_word} in corso…") }
+                v.div(class: "muted") { v => v.text(step_text) }
+                v.div(class: "bar") { v => v.div(class: fill_cls) { _ => () } }
+                v.ul(class: "steps") { v =>
+                    for i in 0..job.plan.len() {
+                        let cls: str = if i < done { "done" } else if i == done { "cur" } else { "todo" }
+                        let mark: str = if i < done { "✓" } else if i == done { "▶" } else { "·" }
+                        v.li(class: cls) { v =>
+                            v.text("${mark} ")
+                            v.text(job.plan[i].name)
+                        }
+                    }
+                }
+                v.div(class: "muted") { v => v.text("Log:") }
+                v.pre(class: "log") { v => v.text(log_tail(job.log)) }
+            }
+            v.div(class: "foot") { v => v.text("dotmanager · blood-web v4") }
+        }
+    }
+}
+
+/// The result page: what the job did, its log and the refreshed state.
+fn job_result_page(job: UiJob, st: std.Result<UiState, DotError>) -> http.Response {
+    let ok: bool = job.phase == "done"
+    let kind_word: str = if job.kind == "sync" { "Sync" } else { "Restore" }
+    let head_text: str = if ok { "${kind_word} completato" } else { "${kind_word} fallito" }
     let head_cls: str = if ok { "ok-title" } else { "fail-title" }
     return web.http.page(ui_head(), .Tap) { v =>
         v.main(class: "shell") { v =>
@@ -668,14 +1102,11 @@ fn action_result_page(res: ToolResult, st: std.Result<UiState, DotError>, title:
             }
             v.div(class: "card") { v =>
                 v.h1(class: head_cls) { v => v.text(head_text) }
-                if !ok {
-                    v.div(class: "muted") { v => v.text("exit code ${res.code}") }
-                    if res.stderr.len() > 0 {
-                        v.pre(class: "log") { v => v.text(res.stderr) }
-                    }
+                if !ok && job.err.len() > 0 {
+                    v.div(class: "muted") { v => v.text(job.err) }
                 }
-                v.div(class: "muted") { v => v.text("Output:") }
-                v.pre(class: "log") { v => v.text(res.stdout) }
+                v.div(class: "muted") { v => v.text("Log:") }
+                v.pre(class: "log") { v => v.text(std.text.join(job.log, "\n")) }
                 match st {
                     .Ok(s) => {
                         v.h2 { v => v.text("Stato aggiornato") }

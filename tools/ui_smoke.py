@@ -201,16 +201,41 @@ def main():
             checks["cross-site post refused"] = False
         except urllib.error.HTTPError as he:
             checks["cross-site post refused"] = he.code == 403
+        # --- the job flow: POST queues the action and redirects to the job
+        # page; the browser walks it with meta-refresh, so the test walks it
+        # too, one GET per step, until the result page shows up. ---
         req_sync = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/sync/run", data=b"",
                                           headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
-        run_page = urllib.request.urlopen(req_sync, timeout=120).read().decode()
-        checks["sync run completes"] = "completato" in run_page
+        resp = urllib.request.urlopen(req_sync, timeout=120)
+        job_url = resp.geturl()
+        html = resp.read().decode()
+        checks["sync job shows progress"] = "in corso" in html
+        # A wrong token is refused while the job is alive: the job URL is a
+        # capability. (After the result page the job file deletes itself, so
+        # this check runs before the walk below.)
+        bad_url = job_url.rsplit("/", 1)[0] + "/nope"
+        try:
+            urllib.request.urlopen(bad_url, timeout=10)
+            checks["job token guard"] = False
+        except urllib.error.HTTPError as he:
+            checks["job token guard"] = he.code == 403
+        for _ in range(100):
+            if "completato" in html or "fallito" in html:
+                break
+            html = urllib.request.urlopen(job_url, timeout=120).read().decode()
+        checks["sync run completes"] = "completato" in html
         state_after = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
         checks["state is up-to-date after the run"] = state_after.get("sources", [{}])[0].get("state") == "up-to-date"
         req_pull = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/pull/run", data=b"",
                                           headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
-        pull_page = urllib.request.urlopen(req_pull, timeout=120).read().decode()
-        checks["restore run completes"] = "completato" in pull_page
+        resp = urllib.request.urlopen(req_pull, timeout=120)
+        job_url = resp.geturl()
+        html = resp.read().decode()
+        for _ in range(100):
+            if "completato" in html or "fallito" in html:
+                break
+            html = urllib.request.urlopen(job_url, timeout=120).read().decode()
+        checks["restore run completes"] = "completato" in html
 
         # --- the sources management page: list, add form, traversal guard,
         # cross-site guard, remove ---
