@@ -389,15 +389,51 @@ pub fn stage_commit_push(cfg: Config, repo: Repo, message: str, animate: bool) -
 }
 
 /// Pushes HEAD to origin, mapping a rejected push to PushRejected. Never
-/// force-pushes, whatever the remote says.
+/// force-pushes, whatever the remote says. On a terminal the push runs with
+/// git's own progress on inherited streams: the upload is the long part of a
+/// sync and its owner deserves to watch it (and the remote's real complaints,
+/// which used to hide behind a capture).
 pub fn push_head(repo: Repo, animate: bool) needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    if animate {
+        let argv: Vec<std.bytes.Bytes> = []
+        for a in ["git", "--progress", "push", "origin", "HEAD"] {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str(a)
+            argv.push(b)
+        }
+        let cmd: std.sys.RawCommand = std.sys.RawCommand.new(argv)
+        cmd.cwd = "${repo.dir}"
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: false }
+        let run_out: std.Result<std.sys.Exit, std.sys.IoError> = try { .Ok(std.sys.run_raw_inherit(cmd, opts)?) } catch { e => .Err(e) }
+        match run_out {
+            .Err(_) => fail DotError.Git { msg: "git push could not run" },
+            .Ok(ex) => {
+                match ex {
+                    .Code(0) => return,
+                    _ => fail DotError.Git { msg: "push declined by the remote (git exit status); the reason was printed above by git" },
+                }
+            },
+        }
+    }
     let p: ToolResult = run_tool("git", ["push", "origin", "HEAD"], repo.dir, "pushing", animate)
     if tool_ok(p) {
         return
     }
     let said: str = "${p.stderr}\n${p.stdout}"
-    if said.contains("rejected") || said.contains("fetch first") || said.contains("non-fast-forward") {
+    if said.contains("fetch first") || said.contains("non-fast-forward") {
         fail DotError.PushRejected
+    }
+    // Any other rejection is the remote's doing: report what it actually
+    // said (GH001 large files, hooks, quota) instead of guessing at it.
+    let why: Vec<str> = []
+    for line in p.stderr.lines() {
+        if line.len() >= 16 && line[0..16] == "remote: error:" && why.len() < 3 {
+            why.push("${line.trim()}")
+        }
+    }
+    let joined: str = std.text.join(why, " | ")
+    if joined != "" {
+        fail DotError.Git { msg: "push declined by the remote: ${joined}" }
     }
     let said_line: str = first_line(if p.stderr.trim() != "" { p.stderr } else { p.stdout })
     fail DotError.Git { msg: "git push failed: ${said_line}" }

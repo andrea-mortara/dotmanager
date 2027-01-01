@@ -95,6 +95,10 @@ token: ""
 Default deny list (never synced): `.env`, `*.pem`, `*.key`, `*token*`, `*secret*`, `credentials*`,
 `id_*`, `.netrc`, `.git`. Skipped files are listed **by path**, never by content.
 
+Files of 100 MB and above never travel: GitHub rejects such pushes (GH001), so dotmanager keeps
+them local and names them in the run output (`skipped (over the remote's 100 MB limit, kept local):
+path (106 MB)`) instead of dying mid-push.
+
 Detected default catalog: mangowm, noctalia, neovim, zathura, btop, cava, qwen-code, fastfetch,
 kb-pywal, keyb, kitty, pvetop, second-brain, yazi — only existing folders are offered.
 

@@ -139,9 +139,19 @@ fn cmp_rel(a: TreeFile, b: TreeFile) -> Ordering {
 
 /// Every file below `root` that passes the deny list, sorted by relative
 /// path, plus the denied paths (listed by path, never by content).
+///
+/// GitHub rejects any push containing a file over 100 MB (GH001), so files
+/// at or above this size never enter a tree: they stay local and get
+/// reported instead of killing the push minutes after it started.
+pub const MAX_PUSH_BYTES: u64 = 100_000_000
+
 pub struct TreeScan {
     pub files: Vec<TreeFile>,
     pub skipped: Vec<str>,
+    /// Files too big for the remote to accept (GitHub blocks anything over
+    /// 100 MB): (relative path, size in bytes). They stay local and are
+    /// reported, never copied, never hashed.
+    pub oversized: Vec<(str, u64)>,
 }
 
 /// The relative path of `path` below `root` (`root/sub/x` -> `sub/x`).
@@ -163,6 +173,7 @@ pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.s
     let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => [] }
     let files: Vec<TreeFile> = []
     let skipped: Vec<str> = []
+    let oversized: Vec<(str, u64)> = []
     for e in entries {
         if e.is_dir {
             ()
@@ -171,17 +182,32 @@ pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.s
             if path_denied(rel, deny, allow) {
                 skipped.push(rel)
             } else {
-                let read_outcome: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(e.path)?) } catch { err => .Err(err) }
-                match read_outcome {
-                    .Ok(bytes) => {
-                        files.push(TreeFile { rel, hash: sha256_hex(bytes.view_of()) })
-                    },
-                    .Err(err) => match err.kind {
-                        // A link to a directory (the walk never enters links,
-                        // so it arrives here as a file entry) or a broken link
-                        // carries no content of its own: skip it, do not fail.
-                        .IsDir | .NotFound => (),
-                        _ => fail DotError.CopyFailed { msg: "cannot read ${e.path}" },
+                // Size before content: a file the remote cannot accept must
+                // never be hashed, copied or committed. resolve_link follows
+                // links first so a link cannot hide a huge target; a stat
+                // that fails means the entry is gone or a broken link.
+                let real: str = resolve_link(e.path)?
+                let st_out: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(real)?) } catch { _ => .Err(std.sys.IoError { kind: .NotFound, path: "${real}" }) }
+                match st_out {
+                    .Err(_) => (),
+                    .Ok(st) => {
+                        if st.len >= MAX_PUSH_BYTES {
+                            oversized.push((rel, st.len))
+                        } else {
+                            let read_outcome: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(real)?) } catch { err => .Err(err) }
+                            match read_outcome {
+                                .Ok(bytes) => {
+                                    files.push(TreeFile { rel, hash: sha256_hex(bytes.view_of()) })
+                                },
+                                .Err(err) => match err.kind {
+                                    // A link to a directory (the walk never
+                                    // enters links) carries no content of its
+                                    // own: skip it, do not fail.
+                                    .IsDir => (),
+                                    _ => fail DotError.CopyFailed { msg: "cannot read ${e.path}" },
+                                },
+                            }
+                        }
                     },
                 }
             }
@@ -189,7 +215,7 @@ pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.s
     }
     let sorted: Vec<TreeFile> = files
     std.slice.sort_by(mut sorted, |a, b| cmp_rel(a, b))
-    TreeScan { files: sorted, skipped }
+    TreeScan { files: sorted, skipped, oversized }
 }
 
 /// The content fingerprint of a scanned tree: sha256 over the sorted
@@ -591,6 +617,7 @@ pub struct SyncReport {
     pub copied: u64,
     pub removed: u64,
     pub skipped_paths: Vec<str>,
+    pub oversized: Vec<(str, u64)>,
 }
 
 /// Push direction: copies `root_src` onto `root_dst` with content replace —
@@ -648,7 +675,7 @@ pub fn sync_into_scan(move scan: TreeScan, root_src: str, root_dst: str, mut pb:
         let swept: std.Result<(), std.os.Errno> = try { .Ok(std.os.rmdir_bytes(owned.view_of())?) } catch { e => .Err(e) }
         let _ = swept
     }
-    SyncReport { copied, removed, skipped_paths: scan.skipped }
+    SyncReport { copied, removed, skipped_paths: scan.skipped, oversized: scan.oversized }
 }
 
 /// Linear search of one relative path in a scanned tree.

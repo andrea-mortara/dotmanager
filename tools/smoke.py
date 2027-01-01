@@ -300,6 +300,22 @@ def main():
     checks["stranded commit reached the remote"] = bare_count(bare5) == before11 + 1
 
     # ------------------------------------------------------------------
+    # Phase 12: files over the remote's limit stay local, reported.
+    # ------------------------------------------------------------------
+    root6, home6, bare6, alpha6, _ = make_home("dm-big-", with_sources=False)
+    cleanup.append(root6)
+    huge = os.path.join(alpha6, "huge.bin")
+    with open(huge, "wb") as f:
+        f.truncate(101_000_000)  # sparse: full size, no disk cost
+    code, text = run(home6, ["--sync", "--non-interactive", "--yes",
+                             "--source", "alpha=" + alpha6, "--origin", bare6])
+    checks["oversized sync exits 0"] = code == 0
+    checks["oversized file reported"] = "over the remote's 100 MB limit" in text
+    tree = bare_tree(bare6)
+    checks["oversized file stayed out of the repo"] = not any("huge.bin" in p for p in tree)
+    checks["small files still synced"] = "alpha/settings.txt" in tree
+
+    # ------------------------------------------------------------------
     failed = [name for name, ok in checks.items() if not ok]
     for name, ok in checks.items():
         print(f"{'PASS' if ok else 'FAIL'}: {name}")

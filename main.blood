@@ -286,6 +286,12 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
             } else if report.skipped_paths.len() > 0 {
                 out("  skipped ${report.skipped_paths.len()} deny-listed paths (--verbose to list)\n")?
             }
+            // Files the remote could never accept: named, with their size,
+            // and kept local — the push must not die minutes after it starts.
+            for (rel, size) in report.oversized {
+                let mb: u64 = (size + 500_000) / 1_000_000
+                out("  skipped (over the remote's 100 MB limit, kept local): ${rel} (${mb} MB)\n")?
+            }
             state_entries.push((cur.clone(), SourceState { local_fp: "${fps[i]}", remote_fp: "${fps[i]}", synced_at: "${now_s}" }))
             manifest.push((cur, ManifestEntry { fingerprint: "${fps[i]}", synced_at: "${now_s}", commit: "${base_commit}" }))
         } else {
