@@ -135,7 +135,8 @@ def main():
         refs = git_bare(bare, "for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n")[0]
         link_content = git_bare(bare, "show", "refs/heads/" + refs + ":alpha/filelink")
         checks["file link holds the target content"] = link_content.strip() == "alpha file"
-    checks["output lists the skipped path"] = "skipped (deny list): .env" in text
+    checks["normal run summarizes skips"] = "deny-listed paths (--verbose to list)" in text
+    checks["normal run hides skipped files"] = "skipped (deny list):" not in text
     manifest_path = os.path.join(home, DATA, "repo", "manifest.json")
     ok_manifest = False
     if os.path.exists(manifest_path):
@@ -166,9 +167,10 @@ def main():
         f.write("changed line\n")
     with open(os.path.join(alpha, "new.txt"), "w") as f:
         f.write("new file\n")
-    code, text = run(home, sync_args)
+    code, text = run(home, ["--verbose"] + sync_args)
     checks["change run exits 0"] = code == 0
     checks["status shows local newer (push)"] = "local newer (push)" in text
+    checks["verbose lists denied files"] = "skipped (deny list): .env" in text
     checks["change run committed"] = bare_count(bare) == commits_after_first + 1
     tree = bare_tree(bare)
     checks["new file reached the repo"] = "alpha/new.txt" in tree
@@ -263,6 +265,20 @@ def main():
     checks["second run asks again"] = "push updates now?" in text
     code, text = run(home4, ["--source", "alpha=" + alpha4, "--origin", bare4, "--yes"])
     checks["yes answers the offer"] = code == 0 and bare_count(bare4) == commits_before + 2
+
+    # ------------------------------------------------------------------
+    # Phase 10: commits work where the git config chain has no identity.
+    # ------------------------------------------------------------------
+    root5, home5, bare5, alpha5, _ = make_home("dm-ident-", with_sources=False)
+    cleanup.append(root5)
+    # Drop the identity make_home wrote: the fallback chain must take over.
+    os.unlink(os.path.join(home5, ".gitconfig"))
+    code, text = run(home5, ["--sync", "--non-interactive", "--yes",
+                             "--source", "alpha=" + alpha5, "--origin", bare5])
+    checks["identityless commit succeeds"] = code == 0
+    if code == 0:
+        author = git_bare(bare5, "log", "--format=%ae", "-1")
+        checks["commit carries a fallback author"] = "@" in author
 
     # ------------------------------------------------------------------
     failed = [name for name, ok in checks.items() if not ok]

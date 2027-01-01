@@ -57,6 +57,7 @@ dotmanager [--status|--sync|--restore|--delete] [options]
   --dry-run           plan only; change nothing
   --yes, -y           confirm every prompt
   --quiet, -q         no spinner animation
+  --verbose, -v       list every denied path instead of a one-line summary
   --non-interactive   never prompt (prompts become errors unless --yes)
   --source NAME=PATH  add a source (repeatable; wins over the config)
   --origin URL_OR_PATH push to this origin instead of creating one
@@ -108,6 +109,9 @@ kb-pywal, keyb, kitty, pvetop, second-brain, yazi — only existing folders are 
 
 - A rejected push is reported, never retried with force; diverged histories are reported, never
   rewritten.
+- Commits are authored by your git identity (local or global config); where there is none, gh mode
+  borrows your GitHub identity and everything else falls back to a neutral `dotmanager` author —
+  a machine without a global identity still pushes.
 - Copy or restore failures abort before any commit, so repo and local stay intact.
 - Symlinks inside a source folder never travel as links: a link to a regular
   file is followed (its content syncs as an ordinary file), links to

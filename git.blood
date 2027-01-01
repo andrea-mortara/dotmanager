@@ -318,6 +318,39 @@ pub fn repo_has_content(repo: Repo) -> bool needs { std.sys.Fs } {
 // Commit and push
 // ---------------------------------------------------------------------------
 
+/// Reads one git config value from `dir` (local, then global), "" when unset.
+fn git_cfg(dir: str, key: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let r: ToolResult = run_tool("git", ["config", "${key}"], dir, "", false)
+    if !tool_ok(r) {
+        ""
+    } else {
+        "${r.stdout.trim()}"
+    }
+}
+
+/// The author for dotmanager's own commits. The repo's resolved identity wins
+/// (the owner may have set it anywhere in git's config chain); otherwise gh
+/// mode borrows the owner's GitHub identity; failing that a neutral default.
+/// A machine with no global identity at all must still be able to commit:
+/// without this every push died on "Author identity unknown".
+pub fn commit_identity(cfg: Config, repo: Repo) -> (str, str) needs { std.sys.Process, std.sys.Stdio } {
+    let name: str = git_cfg(repo.dir, "user.name")
+    let email: str = git_cfg(repo.dir, "user.email")
+    if name != "" && email != "" {
+        return (name, email)
+    }
+    if resolved_auth_mode(cfg) == "gh" {
+        let login_r: ToolResult = run_tool("gh", ["api", "user", "--jq", ".login"], "", "", false)
+        if tool_ok(login_r) && login_r.stdout.trim() != "" {
+            let login: str = login_r.stdout.trim()
+            let id_r: ToolResult = run_tool("gh", ["api", "user", "--jq", ".id"], "", "", false)
+            let id: str = if tool_ok(id_r) { "${id_r.stdout.trim()}" } else { "0" }
+            return (login, "${id}+${login}@users.noreply.github.com")
+        }
+    }
+    ("dotmanager", "dotmanager@localhost")
+}
+
 pub struct PushOutcome {
     pub committed: bool,
     pub changed_files: u64,
@@ -327,7 +360,7 @@ pub struct PushOutcome {
 /// Stages everything, commits when there is something to commit, pushes, and
 /// reports what happened. A rejected push fails PushRejected and is never
 /// retried; the working tree keeps its staged state either way.
-pub fn stage_commit_push(repo: Repo, message: str, animate: bool) -> PushOutcome needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+pub fn stage_commit_push(cfg: Config, repo: Repo, message: str, animate: bool) -> PushOutcome needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
     let add: ToolResult = run_tool("git", ["add", "-A"], repo.dir, "staging changes", animate)
     if !tool_ok(add) {
         fail DotError.Git { msg: "git add failed: ${first_line(add.stderr)}" }
@@ -340,7 +373,10 @@ pub fn stage_commit_push(repo: Repo, message: str, animate: bool) -> PushOutcome
         return PushOutcome { committed: false, changed_files: 0, commit: head_commit(repo.dir, false) }
     }
     let changed: u64 = status.stdout.lines().len()
-    let commit: ToolResult = run_tool("git", ["commit", "-m", "${message}"], repo.dir, "committing", animate)
+    let (cname, cemail): (str, str) = commit_identity(cfg, repo)
+    // -c overrides keep the commit working even where the config chain has
+    // no identity; they never persist anywhere.
+    let commit: ToolResult = run_tool("git", ["-c", "user.name=${cname}", "-c", "user.email=${cemail}", "commit", "-m", "${message}"], repo.dir, "committing", animate)
     if !tool_ok(commit) {
         fail DotError.Git { msg: "git commit failed: ${first_line(commit.stderr)}" }
     }
@@ -369,7 +405,7 @@ pub fn push_head(repo: Repo, animate: bool) needs { std.sys.Process, std.sys.Std
 
 /// Removes one source from the repository (`git rm -r`), updates the manifest
 /// without it, commits and pushes. The local folder is never touched.
-pub fn delete_source(repo: Repo, name: str, remaining: Vec<(str, ManifestEntry)>, message: str, animate: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DotError } {
+pub fn delete_source(cfg: Config, repo: Repo, name: str, remaining: Vec<(str, ManifestEntry)>, message: str, animate: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DotError } {
     let rm: ToolResult = run_tool("git", ["rm", "-r", "-q", "${name}"], repo.dir, "removing ${name} from the repo", animate)
     if !tool_ok(rm) {
         // Not tracked (never pushed): drop the manifest entry only.
@@ -379,7 +415,7 @@ pub fn delete_source(repo: Repo, name: str, remaining: Vec<(str, ManifestEntry)>
         }
     }
     write_manifest(repo, remaining)?
-    let out: PushOutcome = stage_commit_push(repo, message, animate)?
+    let out: PushOutcome = stage_commit_push(cfg, repo, message, animate)?
     out.changed_files
 }
 
