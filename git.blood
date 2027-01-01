@@ -370,6 +370,10 @@ pub fn stage_commit_push(cfg: Config, repo: Repo, message: str, animate: bool) -
         fail DotError.Git { msg: "git status failed: ${first_line(status.stderr)}" }
     }
     if status.stdout.trim() == "" {
+        // Nothing to commit does not mean nothing to push: a local commit
+        // left behind by an earlier failed run still waits on the remote,
+        // and the working tree alone cannot reveal it.
+        push_head(repo, animate)?
         return PushOutcome { committed: false, changed_files: 0, commit: head_commit(repo.dir, false) }
     }
     let changed: u64 = status.stdout.lines().len()

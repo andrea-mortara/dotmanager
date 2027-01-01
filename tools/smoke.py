@@ -281,6 +281,25 @@ def main():
         checks["commit carries a fallback author"] = "@" in author
 
     # ------------------------------------------------------------------
+    # Phase 11: a local commit left unpushed by an earlier failed run
+    # still reaches the remote on the next sync.
+    # ------------------------------------------------------------------
+    repo5 = os.path.join(home5, DATA, "repo")
+    stuck_env = dict(os.environ)
+    stuck_env["HOME"] = home5
+    subprocess.run(
+        ["git", "-C", repo5, "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "--allow-empty", "-m", "stuck commit"],
+        check=True, capture_output=True, text=True, timeout=30, env=stuck_env,
+    )
+    before11 = bare_count(bare5)
+    code, text = run(home5, ["--sync", "--non-interactive", "--yes",
+                             "--source", "alpha=" + alpha5, "--origin", bare5])
+    checks["stranded commit run exits 0"] = code == 0
+    checks["stranded commit says nothing to commit"] = "nothing to commit" in text
+    checks["stranded commit reached the remote"] = bare_count(bare5) == before11 + 1
+
+    # ------------------------------------------------------------------
     failed = [name for name, ok in checks.items() if not ok]
     for name, ok in checks.items():
         print(f"{'PASS' if ok else 'FAIL'}: {name}")

@@ -208,9 +208,17 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
     let stamp: str = now_stamp()
     let now_s: str = now_rfc3339()
     let base_commit: str = head_commit(repo.dir, false)
+    // Pre-pass: one scan per source gives the fingerprint, the file count and
+    // the push decision — and the totals the progress bar counts against.
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let counts: Vec<u64> = []
+    let fps: Vec<str> = []
+    let skipped_counts: Vec<u64> = []
+    let needed: Vec<bool> = []
     for (name_v, path_v) in cfg.sources {
-        // Owned copies: the loop borrows cfg, and the collected entries below
-        // outlive each iteration.
+        // Owned copies: the loop borrows cfg, and the vectors below outlive
+        // each iteration.
         let name: str = "${name_v}"
         let path: str = "${path_v}"
         let local: str = expand_home(path)?
@@ -219,46 +227,73 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
             out("skip ${name}: ${local} does not exist\n")?
             continue
         }
-        if flags.dry_run {
-            let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
-            let fp: str = content_fingerprint(scan.files)
-            out("would push ${name}: ${scan.files.len()} files from ${local}${if scan.skipped.len() > 0 { " (${scan.skipped.len()} secret-like paths skipped)" } else { "" }}\n")?
-            state_entries.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
-            manifest.push((name, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${base_commit}" }))
-            continue
-        }
+        let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
+        let fp: str = content_fingerprint(scan.files)
         // Fingerprint before copying: identical trees need neither copy nor
         // commit, which keeps repeated runs silent instead of churning commits.
-        let local_fp: str = folder_fingerprint(local, deny, cfg.allows)?
         let repo_fp: str = remote_fingerprint(repo, name, deny, cfg.allows)?
-        if repo_fp != "" && repo_fp == local_fp {
-            state_entries.push(("${name}", SourceState { local_fp: "${local_fp}", remote_fp: "${local_fp}", synced_at: "${now_s}" }))
-            manifest.push((name, ManifestEntry { fingerprint: "${local_fp}", synced_at: "${now_s}", commit: "${base_commit}" }))
-            continue
-        }
-        let report: SyncReport = sync_into(local, "${repo.dir}/${name}", deny, cfg.allows)?
-        let line: str = "pushed ${name}: ${report.copied} files"
-        if report.removed > 0 {
-            line = "${line}, ${report.removed} removed from the repo"
-        }
-        out("${line}\n")?
-        // Denied paths stay out of the normal output: one summary line. The
-        // full list is what --verbose is for (git internals alone would be
-        // a hundred lines otherwise).
-        if flags.verbose {
-            for sk in report.skipped_paths {
-                out("  skipped (deny list): ${sk}\n")?
-            }
-        } else if report.skipped_paths.len() > 0 {
-            out("  skipped ${report.skipped_paths.len()} deny-listed paths (--verbose to list)\n")?
-        }
-        let fp: str = folder_fingerprint("${repo.dir}/${name}", deny, cfg.allows)?
-        state_entries.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
-        manifest.push((name, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${base_commit}" }))
+        names.push("${name}")
+        paths.push("${local}")
+        counts.push(scan.files.len())
+        fps.push("${fp}")
+        skipped_counts.push(scan.skipped.len())
+        needed.push(!(repo_fp != "" && repo_fp == fp))
     }
     if flags.dry_run {
+        let i: u64 = 0
+        while i < names.len() {
+            let cur: str = "${names[i]}"
+            if needed[i] {
+                out("would push ${cur}: ${counts[i]} files from ${paths[i]}${if skipped_counts[i] > 0 { " (${skipped_counts[i]} secret-like paths skipped)" } else { "" }}\n")?
+            }
+            state_entries.push((cur.clone(), SourceState { local_fp: "${fps[i]}", remote_fp: "${fps[i]}", synced_at: "${now_s}" }))
+            manifest.push((cur, ManifestEntry { fingerprint: "${fps[i]}", synced_at: "${now_s}", commit: "${base_commit}" }))
+            i = i + 1
+        }
         out("dry run: nothing committed, nothing pushed\n")?
         return
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < names.len() {
+        if needed[i] {
+            total = total + counts[i]
+        }
+        i = i + 1
+    }
+    let pb: Progress = Progress { done: 0, total, label: "", active: animate && total > 0 }
+    let i: u64 = 0
+    while i < names.len() {
+        let cur: str = "${names[i]}"
+        if needed[i] {
+            pb.label = "${cur}"
+            let scan: TreeScan = scan_tree("${paths[i]}", deny, cfg.allows)?
+            let report: SyncReport = sync_into_scan(scan, "${paths[i]}", "${repo.dir}/${cur}", mut pb)?
+            // The bar steps aside for this source's result line.
+            progress_finish(pb)
+            let line: str = "pushed ${cur}: ${report.copied} files"
+            if report.removed > 0 {
+                line = "${line}, ${report.removed} removed from the repo"
+            }
+            out("${line}\n")?
+            // Denied paths stay out of the normal output: one summary line. The
+            // full list is what --verbose is for (git internals alone would be
+            // a hundred lines otherwise).
+            if flags.verbose {
+                for sk in report.skipped_paths {
+                    out("  skipped (deny list): ${sk}\n")?
+                }
+            } else if report.skipped_paths.len() > 0 {
+                out("  skipped ${report.skipped_paths.len()} deny-listed paths (--verbose to list)\n")?
+            }
+            state_entries.push((cur.clone(), SourceState { local_fp: "${fps[i]}", remote_fp: "${fps[i]}", synced_at: "${now_s}" }))
+            manifest.push((cur, ManifestEntry { fingerprint: "${fps[i]}", synced_at: "${now_s}", commit: "${base_commit}" }))
+        } else {
+            // Unchanged: recorded, never copied.
+            state_entries.push((cur.clone(), SourceState { local_fp: "${fps[i]}", remote_fp: "${fps[i]}", synced_at: "${now_s}" }))
+            manifest.push((cur, ManifestEntry { fingerprint: "${fps[i]}", synced_at: "${now_s}", commit: "${base_commit}" }))
+        }
+        i = i + 1
     }
     if manifest.len() == 0 {
         out("nothing to sync\n")?
@@ -277,7 +312,7 @@ fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
     if outcome.committed {
         out("committed and pushed ${outcome.changed_files} files (${outcome.commit})\n")?
     } else {
-        out("repo already up-to-date; nothing to commit\n")?
+        out("nothing to commit; remote checked\n")?
     }
     let _ = save_state(StateFile { entries: state_entries })?
 }

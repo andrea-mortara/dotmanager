@@ -96,6 +96,68 @@ pub fn spinner_glyph(step: u64) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// Push progress bar
+// ---------------------------------------------------------------------------
+
+/// Live push progress: one redrawn line while files copy, taken off the
+/// screen when the source's result line takes its place.
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    /// The source currently copying, shown after the counts.
+    pub label: str,
+    /// False under --quiet, off a TTY-less run, or with nothing to copy.
+    pub active: bool,
+}
+
+pub const BAR_WIDTH: u64 = 24
+
+/// The bar itself: filled and empty cells in the app palette, counts and the
+/// current source name behind it.
+pub fn progress_line(done: u64, total: u64, label: str) -> str {
+    let shown: u64 = if done > total { total } else { done }
+    let filled: u64 = if total > 0 { shown * BAR_WIDTH / total } else { BAR_WIDTH }
+    if filled > BAR_WIDTH {
+        filled = BAR_WIDTH
+    }
+    let cells: str = ""
+    let i: u64 = 0
+    while i < BAR_WIDTH {
+        if i < filled {
+            cells = "${cells}${col_amber()}█${esc_reset()}"
+        } else {
+            cells = "${cells}${col_muted()}░${esc_reset()}"
+        }
+        i = i + 1
+    }
+    "${col_muted()}[${esc_reset()}${cells}${col_muted()}]${esc_reset()} ${col_fg()}${shown}/${total} files${esc_reset()}${if label != "" { " · ${col_fg()}${label}${esc_reset()}" } else { "" }}"
+}
+
+/// Writes bytes to stdout, swallowing write errors (a closed terminal must
+/// never abort a sync over its progress line).
+fn progress_write(line: str) needs { std.sys.Stdio } {
+    let out: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?) } catch { e => .Err(e) }
+    let _ = out
+}
+
+/// One more file done: redraw the bar in place.
+pub fn progress_bump(mut p: Progress) needs { std.sys.Stdio } {
+    if !p.active || p.total == 0 {
+        return
+    }
+    p.done = p.done + 1
+    progress_write("\r\x1b[K${progress_line(p.done, p.total, p.label)}")
+}
+
+/// Takes the bar off the screen; the caller's result line follows.
+pub fn progress_finish(p: Progress) needs { std.sys.Stdio } {
+    if !p.active || p.total == 0 {
+        return
+    }
+    progress_write("\r\x1b[K")
+}
+
+// ---------------------------------------------------------------------------
 // Box drawing (bordered overlays, pvetop help-screen style)
 // ---------------------------------------------------------------------------
 
@@ -187,6 +249,22 @@ test "spinner cycles through the braille frames" {
     assert spinner_glyph(9) == "⠏"
     assert spinner_glyph(10) == "⠋"
     assert spinner_glyph(23) == "⠸"
+}
+
+test "progress_line draws a fixed-width bar with counts and label" {
+    let half: str = progress_line(12, 24, "kitty")
+    assert half.contains("12/24 files")
+    assert half.contains("kitty")
+    let full: str = progress_line(24, 24, "x")
+    assert full.contains("24/24 files")
+    // No empty cells left once the bar is full.
+    assert !full.contains("░")
+    let empty: str = progress_line(0, 24, "x")
+    assert empty.contains("░")
+    // Over budget never overflows the bar.
+    let over: str = progress_line(999, 24, "x")
+    assert over.contains("24/24 files")
+    assert !over.contains("░")
 }
 
 test "checklist rows keep the box bars aligned" {

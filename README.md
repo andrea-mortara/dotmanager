@@ -16,7 +16,8 @@ flow. No daemon, no database: a folder, a git repo and a manifest.
   itself immediately. Non-TTY runs degrade to numbered prompts.
 - **Sync** copies each enabled folder into `<repo>/<name>/` (content replace, so local deletions
   propagate), applies the deny list, writes `manifest.json` (per-source sha256 fingerprints), commits
-  and pushes with a braille spinner.
+  and pushes with a braille spinner. On a terminal the copy runs behind a live progress bar
+  (`[####░░] 512/2050 files · qwen-code`) so a long push never feels stuck; `--quiet` hides it.
 - **Restore** moves the current local folder to a timestamped backup, copies the repo version back,
   prunes old backups. Local data is never destroyed without a backup.
 - **Status** on every run shows `source | local | pushed | state` with direction awareness:

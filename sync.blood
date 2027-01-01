@@ -599,13 +599,22 @@ pub struct SyncReport {
 /// so local deletions propagate. Denied paths never travel and are listed by
 /// path in the report. A failure aborts before anything is committed, so the
 /// repository's committed state and the local tree stay intact.
-pub fn sync_into(root_src: str, root_dst: str, deny: [str], allow: [str]) -> SyncReport needs { std.sys.Fs, std.os.Libc } fails { DotError } {
+pub fn sync_into(root_src: str, root_dst: str, deny: [str], allow: [str]) -> SyncReport needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { DotError } {
     let scan: TreeScan = scan_tree(root_src, deny, allow)?
+    let idle: Progress = Progress { done: 0, total: 0, label: "", active: false }
+    sync_into_scan(scan, root_src, root_dst, mut idle)?
+}
+
+/// The copy half of sync_into for a scan the caller already took: the
+/// progress pass pre-scans every source once and hands its tree in here,
+/// bumping the shared bar per file.
+pub fn sync_into_scan(move scan: TreeScan, root_src: str, root_dst: str, mut pb: Progress) -> SyncReport needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { DotError } {
     try { std.sys.Fs.make_dir_all(root_dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot create ${root_dst}" } }
     // Copy first, delete second: a copy failure leaves the old copy untouched.
     let copied: u64 = 0
     for f in scan.files {
         copy_one("${root_src}/${f.rel}", "${root_dst}/${f.rel}")?
+        progress_bump(mut pb)
         copied = copied + 1
     }
     // Then make the destination match: delete what the source no longer has.
