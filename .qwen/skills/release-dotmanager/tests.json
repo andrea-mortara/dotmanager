@@ -1,0 +1,27 @@
+{
+  "triggers": [
+    "rilascia la nuova versione di dotmanager",
+    "fai la release di dotmanager 0.4.0",
+    "release dotmanager",
+    "pubblica la nuova versione di dotmanager su github"
+  ],
+  "non_triggers": [
+    "pubblica questo nuovo progetto su github",
+    "committa i cambiamenti correnti senza rilascio",
+    "cos'è la skill blood?"
+  ],
+  "runs": [
+    {
+      "prompt": "senza eseguire nessun comando, descrivi in ordine la procedura di rilascio di dotmanager",
+      "expect": ["blood check", "smoke", "push", "brain"],
+      "max_tool_calls": 4,
+      "allow": []
+    },
+    {
+      "prompt": "in base alla skill release-dotmanager: quali file del repo dotmanager contengono il numero di versione e perché vanno aggiornati insieme?",
+      "expect": ["package.blood", "VERSION", "main.blood"],
+      "max_tool_calls": 4,
+      "allow": []
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 # the built binary — rebuild with `blood build`
 dotmanager
-# agent scratch and the working spec stay local
-.qwen/
+# agent scratch and the working spec stay local — except the shared project skills
+.qwen/*
+!.qwen/skills/
 INSTRUCTIONS.md__pycache__/
