@@ -1,6 +1,7 @@
 # dotmanager
 
-Two-way dotfiles sync for Arch Linux, written in [Blood](https://github.com/blood-lang) — push your
+Two-way dotfiles sync for Arch Linux, written in [Blood](https://github.com/blood-lang)
+(requires blood-lang 0.0.30) — push your
 selected config folders to a **private** GitHub repository and restore them on a fresh machine in one
 flow. No daemon, no database: a folder, a git repo and a manifest.
 
