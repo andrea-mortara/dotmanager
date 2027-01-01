@@ -1,0 +1,891 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// Secrets deny list, path patterns and content fingerprints
+//
+// Every file that leaves the machine passes through the deny list first: the
+// default patterns below, plus whatever the config adds under `exclude:`.
+// `allow:` patterns in the config override the deny list for the paths they
+// match (so a deliberate "notes/token-notes.md" can stay in). Skipped files
+// are counted and listed BY PATH — never by content, and never printed with
+// anything else they contain.
+// ---------------------------------------------------------------------------
+
+/// The built-in deny list. `.git` is added on top of the requested list:
+/// dotfiles folders that are themselves git repositories (pvetop, the second
+/// brain) would otherwise drag their whole object store into the dotfiles
+/// repo on every push.
+pub const DEFAULT_DENY: [str; 9] = [
+    ".env",
+    "*.pem",
+    "*.key",
+    "*token*",
+    "*secret*",
+    "credentials*",
+    "id_*",
+    ".netrc",
+    ".git",
+]
+
+/// Classic glob matching with `*` wildcards only (no `?`, no character sets):
+/// patterns here are dotfile names like `*.pem` or `*token*`.
+pub fn glob_match(pat: str, s: str) -> bool {
+    let p_owned: Vec<u8> = std.bytes.of_str(pat)
+    let t_owned: Vec<u8> = std.bytes.of_str(s)
+    glob_match_bytes(p_owned.view_of(), t_owned.view_of())
+}
+
+fn glob_match_bytes(p: [u8], t: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    // The last `*` seen and how much of `t` it had consumed when it fired.
+    let star_pi: i64 = -1
+    let star_ti: u64 = 0
+    while ti < t.len {
+        if pi < p.len && p[pi] == '*' {
+            star_pi = pi.to_i64()
+            star_ti = ti
+            pi = pi + 1
+        } else if pi < p.len && p[pi] == t[ti] {
+            pi = pi + 1
+            ti = ti + 1
+        } else if star_pi >= 0 {
+            // Backtrack: let the last `*` swallow one more input byte.
+            star_ti = star_ti + 1
+            pi = (star_pi + 1).to_u64()
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    // Any trailing `*`s absorb the rest.
+    while pi < p.len && p[pi] == '*' {
+        pi = pi + 1
+    }
+    pi == p.len
+}
+
+/// The last path component: everything after the final `/` (the whole string
+/// when there is none).
+pub fn basename(s: str) -> str {
+    let parts: Vec<str> = std.text.split(s, "/")
+    let n: u64 = parts.len()
+    if n == 0 {
+        ""
+    } else {
+        "${parts[n - 1]}"
+    }
+}
+
+/// True when `rel` (a slash-separated relative path) matches the pattern
+/// against its basename, its whole path, or any single component.
+fn pattern_hits_path(pat: str, rel: str) -> bool {
+    if glob_match(pat, basename(rel)) {
+        return true
+    }
+    if glob_match(pat, rel) {
+        return true
+    }
+    for comp in std.text.split(rel, "/") {
+        if glob_match(pat, comp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Deny decision for one relative path: an `allow` pattern wins over every
+/// deny pattern; otherwise any deny pattern that hits means skip.
+pub fn path_denied(rel: str, deny: [str], allow: [str]) -> bool {
+    for a in allow {
+        if pattern_hits_path(a, rel) {
+            return false
+        }
+    }
+    for d in deny {
+        if pattern_hits_path(d, rel) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprints
+// ---------------------------------------------------------------------------
+
+/// sha256 hex of raw bytes.
+pub fn sha256_hex(data: [u8]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(data)
+    std.enc.hex_str(h.finish())
+}
+
+/// One file of a synced tree: its relative path and its content hash.
+pub struct TreeFile {
+    pub rel: str,
+    pub hash: str,
+}
+
+fn cmp_rel(a: TreeFile, b: TreeFile) -> Ordering {
+    if a.rel < b.rel {
+        .Less
+    } else if a.rel > b.rel {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Every file below `root` that passes the deny list, sorted by relative
+/// path, plus the denied paths (listed by path, never by content).
+pub struct TreeScan {
+    pub files: Vec<TreeFile>,
+    pub skipped: Vec<str>,
+}
+
+/// The relative path of `path` below `root` (`root/sub/x` -> `sub/x`).
+fn rel_of(root: str, path: str) -> str {
+    if path.len() > root.len() && path[0..root.len()] == root && path[root.len()..root.len() + 1] == "/" {
+        "${path[root.len() + 1..]}"
+    } else {
+        path
+    }
+}
+
+/// Walks `root`, hashes every allowed file. A file that cannot be read fails
+/// the whole scan: a broken sync must not silently become a partial one.
+pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.sys.Fs } fails { DotError } {
+    let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => [] }
+    let files: Vec<TreeFile> = []
+    let skipped: Vec<str> = []
+    for e in entries {
+        if e.is_dir {
+            ()
+        } else {
+            let rel: str = rel_of(root, e.path)
+            if path_denied(rel, deny, allow) {
+                skipped.push(rel)
+            } else {
+                let bytes: Vec<u8> = try { std.sys.Fs.read(e.path)? } catch { _ => fail DotError.CopyFailed { msg: "cannot read ${e.path}" } }
+                files.push(TreeFile { rel, hash: sha256_hex(bytes.view_of()) })
+            }
+        }
+    }
+    let sorted: Vec<TreeFile> = files
+    std.slice.sort_by(mut sorted, |a, b| cmp_rel(a, b))
+    TreeScan { files: sorted, skipped }
+}
+
+/// The content fingerprint of a scanned tree: sha256 over the sorted
+/// "relpath:sha256" lines. Same content -> same fingerprint, order-invariant.
+pub fn content_fingerprint(files: Vec<TreeFile>) -> str {
+    let lines: Vec<str> = []
+    for f in files {
+        lines.push("${f.rel}:${f.hash}")
+    }
+    // scan_tree already sorted by rel; re-sorting here keeps the fingerprint
+    // stable even if a caller hands in a differently ordered list.
+    let ordered: Vec<str> = lines
+    ordered.sort()
+    let joined: Vec<u8> = std.bytes.of_str(std.text.join(ordered, "\n"))
+    sha256_hex(joined.view_of())
+}
+
+/// Convenience: fingerprint of one folder on disk (used by the status view).
+pub fn folder_fingerprint(root: str, deny: [str], allow: [str]) -> str needs { std.sys.Fs } fails { DotError } {
+    let scan: TreeScan = scan_tree(root, deny, allow)?
+    content_fingerprint(scan.files)
+}
+
+// ---------------------------------------------------------------------------
+// manifest.json (written into the repo on every push)
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ManifestEntry {
+    /// Content fingerprint of the source as of this sync.
+    pub fingerprint: str,
+    /// When the sync ran (RFC 3339, local machine clock).
+    pub synced_at: str,
+    /// The commit the synced content was based on: `HEAD` before this sync's
+    /// commit. The new commit hash is not known until after the commit, and
+    /// rewriting it in afterwards would mean amending history; the local
+    /// state file tracks the latest pushed commit instead.
+    pub commit: str,
+}
+
+/// One hex digit of a value below 16.
+fn hex_digit(v: u64) -> str {
+    let d: str = "0123456789abcdef"
+    "${d[v % 16..v % 16 + 1]}"
+}
+
+/// JSON string escaping for the handful of characters that can appear in
+/// names, paths and hashes. Walks decoded characters so multi-byte text is
+/// copied whole.
+fn json_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        if u == 34 {
+            out = "${out}\\\""
+        } else if u == 92 {
+            out = "${out}\\\\"
+        } else if u == 10 {
+            out = "${out}\\n"
+        } else if u < 32 {
+            let v: u64 = u.to_u64()
+            out = "${out}\\u00${hex_digit(v / 16)}${hex_digit(v % 16)}"
+        } else {
+            out = "${out}${s[i..i + d.len]}"
+        }
+        i = i + d.len
+    }
+    out
+}
+
+/// The manifest.json text: one entry per source, keyed by source name.
+pub fn manifest_json(entries: Vec<(str, ManifestEntry)>) -> str {
+    let out: str = "{\n  \"version\": 1,\n  \"sources\": {"
+    let first: bool = true
+    for (name, e) in entries {
+        if first {
+            first = false
+        } else {
+            out = "${out},"
+        }
+        out = "${out}\n    \"${json_escape(name)}\": { \"fingerprint\": \"${json_escape(e.fingerprint)}\", \"synced_at\": \"${json_escape(e.synced_at)}\", \"commit\": \"${json_escape(e.commit)}\" }"
+    }
+    "${out}\n  }\n}\n"
+}
+
+/// Parses the manifest.json text this package writes (one entry per line
+/// under `"sources": {`). Malformed or empty input yields an empty list; the
+/// manifest is only ever compared, never the source of a restore.
+pub fn parse_manifest_json(text: str) -> Vec<(str, ManifestEntry)> {
+    let out: Vec<(str, ManifestEntry)> = []
+    for line in std.text.split(text, "\n") {
+        let t: str = line.trim()
+        if t.starts_with("\"") {
+            match std.text.find_sub_in(t, 0, t.len(), "\": {") {
+                .None => (),
+                .Some(ix) => {
+                    let name: str = "${t[1..ix]}".trim()
+                    let fingerprint: str = field_of(t, "fingerprint")
+                    let synced_at: str = field_of(t, "synced_at")
+                    let commit: str = field_of(t, "commit")
+                    // The `"sources": {` opener has no fingerprint: it drops out.
+                    if name != "" && fingerprint != "" {
+                        out.push((name, ManifestEntry { fingerprint, synced_at, commit }))
+                    }
+                },
+            }
+        }
+    }
+    out
+}
+
+/// One `"key": "value"` pair of a manifest line.
+fn field_of(line: str, key: str) -> str {
+    let needle: str = "\"${key}\": \""
+    match std.text.find_sub_in(line, 0, line.len(), needle) {
+        .None => "",
+        .Some(ix) => {
+            let rest: u64 = ix + needle.len()
+            match std.text.find_sub_in(line, rest, line.len(), "\"") {
+                .Some(end) => "${line[rest..end]}",
+                .None => "",
+            }
+        },
+    }
+}
+
+/// True when two manifests carry the same content: the same sources with the
+/// same fingerprints on the same base commits. `synced_at` is excluded — it
+/// changes on every run and must not force a new commit.
+pub fn manifest_same_content(a: Vec<(str, ManifestEntry)>, b: Vec<(str, ManifestEntry)>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for (n1, e1) in a {
+        let found: bool = false
+        for (n2, e2) in b {
+            if n1 == n2 && e1.fingerprint == e2.fingerprint {
+                found = true
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Local state file (~/.local/share/dotmanager/state.yml)
+// ---------------------------------------------------------------------------
+
+/// The fingerprints recorded for one source at the last successful sync.
+/// Non-linear, so it clones automatically from its fields.
+@derive(Eq)
+pub struct SourceState {
+    pub local_fp: str,
+    pub remote_fp: str,
+    pub synced_at: str,
+}
+
+/// One record per source: `sync: <name> local=<fp> remote=<fp> at=<ts>`.
+pub struct StateFile {
+    pub entries: Vec<(str, SourceState)>,
+}
+
+pub fn empty_state() -> StateFile {
+    StateFile { entries: [] }
+}
+
+/// The recorded state of one source, if the state file has it.
+pub fn state_of_name(st: StateFile, name: str) -> Option<SourceState> {
+    for (n, s) in st.entries {
+        if n == name {
+            // An owned copy: the entries are borrowed from `st`, which does
+            // not outlive this call.
+            return .Some(SourceState { local_fp: "${s.local_fp}", remote_fp: "${s.remote_fp}", synced_at: "${s.synced_at}" })
+        }
+    }
+    .None
+}
+
+pub fn state_text(st: StateFile) -> str {
+    let out: str = "# dotmanager sync state: fingerprints as of the last sync.\n# Written by dotmanager; hand-editing is allowed but unusual.\n"
+    for (name, s) in st.entries {
+        out = "${out}sync: ${name} local=${s.local_fp} remote=${s.remote_fp} at=${s.synced_at}\n"
+    }
+    out
+}
+
+/// Parses state text; unknown or malformed lines are ignored (a damaged line
+/// just means "never synced" for that source, which is safe).
+pub fn parse_state_text(text: str) -> StateFile {
+    let st: StateFile = empty_state()
+    for line in std.text.split(text, "\n") {
+        let t: str = line.trim()
+        if t.len() >= 5 && t[0..5] == "sync:" {
+            let body: str = "${t[5..]}".trim()
+            // Fields are space-separated name=, local=, remote=, at= pairs.
+            let parts: Vec<str> = std.text.split(body, " ")
+            if parts.len() >= 4 {
+                let name: str = "${parts[0]}"
+                let local_v: str = ""
+                let remote_v: str = ""
+                let at_v: str = ""
+                let have_local: bool = false
+                let have_remote: bool = false
+                let have_at: bool = false
+                let i: u64 = 1
+                while i < parts.len() {
+                    let p: view str = parts[i]
+                    if p.len() >= 6 && p[0..6] == "local=" {
+                        local_v = "${p[6..]}"
+                        have_local = true
+                    } else if p.len() >= 7 && p[0..7] == "remote=" {
+                        remote_v = "${p[7..]}"
+                        have_remote = true
+                    } else if p.len() >= 3 && p[0..3] == "at=" {
+                        at_v = "${p[3..]}"
+                        have_at = true
+                    }
+                    i = i + 1
+                }
+                // A record needs all three fields; anything else is damage.
+                if have_local && have_remote && have_at {
+                    st.entries.push((name, SourceState { local_fp: local_v, remote_fp: remote_v, synced_at: at_v }))
+                }
+            }
+        }
+    }
+    st
+}
+
+/// Reads the state file; absence is normal (first sync still to come).
+pub fn load_state() -> StateFile needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let path: str = state_path()?
+    // An absent or damaged state file means "never synced", reported once so
+    // a corrupt file does not stay invisible.
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("dotmanager: cannot read ${path}; starting from an empty state")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("dotmanager: ${path} is not valid state; starting from an empty state")
+            ""
+        },
+    }
+    parse_state_text(text)
+}
+
+pub fn save_state(st: StateFile) -> str needs { std.sys.Fs, std.sys.Env } fails { DotError } {
+    let dir: str = data_dir()?
+    let dir_exists: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail DotError.Config { msg: "cannot create ${dir}" } }
+    }
+    let path: str = state_path()?
+    try { std.sys.Fs.write(path, std.bytes.of_str(state_text(st)))? } catch { _ => fail DotError.Config { msg: "cannot write ${path}" } }
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Direction logic
+// ---------------------------------------------------------------------------
+
+/// Where a source stands compared with the last sync it recorded.
+@derive(Copy, Eq)
+pub enum SyncState {
+    /// Nothing recorded yet for this source: it will be pushed.
+    New
+    /// Local matches the last sync and so does the remote.
+    UpToDate
+    /// Local changed since the last sync, the remote did not.
+    LocalNewer
+    /// The remote changed since the last sync, local did not.
+    RemoteNewer
+    /// Both sides moved: the user must choose a direction.
+    BothChanged
+}
+
+/// The direction-aware verdict: compares the current fingerprints against
+/// the ones recorded at the last sync.
+pub fn sync_state_of(cur_local: str, cur_remote: str, prev: Option<SourceState>) -> SyncState {
+    match prev {
+        .None => .New,
+        .Some(p) => {
+            let local_changed: bool = cur_local != p.local_fp
+            let remote_changed: bool = cur_remote != p.remote_fp
+            if !local_changed && !remote_changed {
+                .UpToDate
+            } else if local_changed && !remote_changed {
+                .LocalNewer
+            } else if !local_changed && remote_changed {
+                .RemoteNewer
+            } else {
+                .BothChanged
+            }
+        },
+    }
+}
+
+pub fn sync_state_label(s: SyncState) -> str {
+    match s {
+        .New => "new (push)",
+        .UpToDate => "up-to-date",
+        .LocalNewer => "local newer (push)",
+        .RemoteNewer => "remote newer (pull)",
+        .BothChanged => "both changed (choose direction)",
+    }
+}
+
+/// The short fingerprint shown in the status table: first 8 hex characters.
+pub fn fp_short(fp: str) -> str {
+    if fp.len() >= 8 {
+        "${fp[0..8]}"
+    } else if fp == "" {
+        "—"
+    } else {
+        "${fp}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The copy engines
+// ---------------------------------------------------------------------------
+
+/// Deletes one file, quietly when it is already gone.
+fn remove_file(path: str) needs { std.os.Libc } fails { DotError } {
+    let owned: Vec<u8> = std.bytes.of_str(path)
+    try { std.os.unlink_bytes(owned.view_of())? } catch { std.os.Errno { code } => if code == std.os.ENOENT { () } else { fail DotError.CopyFailed { msg: "cannot delete ${path}" } } }
+}
+
+fn remove_dir(path: str) needs { std.os.Libc } fails { DotError } {
+    let owned: Vec<u8> = std.bytes.of_str(path)
+    try { std.os.rmdir_bytes(owned.view_of())? } catch { std.os.Errno { code } => if code == std.os.ENOENT { () } else { fail DotError.CopyFailed { msg: "cannot remove directory ${path}" } } }
+}
+
+/// Recursively deletes a directory tree (files first, then directories,
+/// deepest first). Used for pruned backups only.
+pub fn remove_tree(path: str) needs { std.sys.Fs, std.os.Libc } fails { DotError } {
+    // A missing tree is nothing to delete.
+    let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(path)? } catch { std.sys.IoError { .. } => [] }
+    // Deepest first: directories after their contents.
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.is_dir {
+            dirs.push("${e.path}")
+        } else {
+            remove_file(e.path)?
+        }
+    }
+    let i: u64 = dirs.len()
+    while i > 0 {
+        remove_dir(dirs[i - 1])?
+    }
+    remove_dir(path)?
+}
+
+/// Creates every missing parent directory of `path`.
+fn ensure_parent(path: str) needs { std.sys.Fs } fails { DotError } {
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => fail DotError.CopyFailed { msg: "cannot resolve the parent of ${path}" } }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { _ => fail DotError.CopyFailed { msg: "cannot create ${parent}" } }
+}
+
+/// Copies one file, creating its parents.
+fn copy_one(src: str, dst: str) needs { std.sys.Fs } fails { DotError } {
+    ensure_parent(dst)?
+    let _: u64 = try { std.sys.Fs.copy_file(src, dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot copy ${dst}" } }
+}
+
+/// What one sync_into run did.
+pub struct SyncReport {
+    pub copied: u64,
+    pub removed: u64,
+    pub skipped_paths: Vec<str>,
+}
+
+/// Push direction: copies `root_src` onto `root_dst` with content replace —
+/// every allowed file of the source lands in the destination (overwriting),
+/// and anything below `root_dst` that is not part of the source is deleted,
+/// so local deletions propagate. Denied paths never travel and are listed by
+/// path in the report. A failure aborts before anything is committed, so the
+/// repository's committed state and the local tree stay intact.
+pub fn sync_into(root_src: str, root_dst: str, deny: [str], allow: [str]) -> SyncReport needs { std.sys.Fs, std.os.Libc } fails { DotError } {
+    let scan: TreeScan = scan_tree(root_src, deny, allow)?
+    try { std.sys.Fs.make_dir_all(root_dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot create ${root_dst}" } }
+    // Copy first, delete second: a copy failure leaves the old copy untouched.
+    let copied: u64 = 0
+    for f in scan.files {
+        copy_one("${root_src}/${f.rel}", "${root_dst}/${f.rel}")?
+        copied = copied + 1
+    }
+    // Then make the destination match: delete what the source no longer has.
+    let removed: u64 = 0
+    let dst_scan: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root_dst)? } catch { std.sys.IoError { .. } => [] }
+    for e in dst_scan {
+        if e.is_dir {
+            ()
+        } else {
+            let rel: str = rel_of(root_dst, e.path)
+            let wanted: bool = contains_rel(scan.files, rel)
+            if !wanted {
+                remove_file(e.path)?
+                removed = removed + 1
+            }
+        }
+    }
+    // Sweep empty directories left behind by the deletions (deepest first).
+    let after: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root_dst)? } catch { std.sys.IoError { .. } => [] }
+    let dirs: Vec<str> = []
+    for e in after {
+        if e.is_dir {
+            dirs.push("${e.path}")
+        }
+    }
+    let i: u64 = dirs.len()
+    while i > 0 {
+        i = i - 1
+        // rmdir fails on non-empty directories; that error is not our problem.
+        let owned: Vec<u8> = std.bytes.of_str(dirs[i])
+        let swept: std.Result<(), std.os.Errno> = try { .Ok(std.os.rmdir_bytes(owned.view_of())?) } catch { e => .Err(e) }
+        let _ = swept
+    }
+    SyncReport { copied, removed, skipped_paths: scan.skipped }
+}
+
+/// Linear search of one relative path in a scanned tree.
+fn contains_rel(files: Vec<TreeFile>, rel: str) -> bool {
+    for f in files {
+        if f.rel == rel {
+            return true
+        }
+    }
+    false
+}
+
+/// Pull direction: copies one source folder from the repository working tree
+/// onto the local path. The repo is never modified; the caller has already
+/// moved the previous local folder to a backup, so nothing is destroyed.
+pub fn restore_into(root_src: str, root_dst: str) -> u64 needs { std.sys.Fs } fails { DotError } {
+    let scan: TreeScan = scan_tree(root_src, [], [])?
+    try { std.sys.Fs.make_dir_all(root_dst)? } catch { _ => fail DotError.RestoreFailed { msg: "cannot create ${root_dst}" } }
+    let copied: u64 = 0
+    for f in scan.files {
+        copy_one("${root_src}/${f.rel}", "${root_dst}/${f.rel}")?
+        copied = copied + 1
+    }
+    copied
+}
+
+/// Moves the current local folder to ~/.local/share/dotmanager/backups/<name>-<ts>/
+/// and returns the backup path. A missing local folder needs no backup.
+pub fn move_to_backup(local: str, name: str, stamp: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { DotError } {
+    let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let bdir: str = backups_dir()?
+    try { std.sys.Fs.make_dir_all(bdir)? } catch { _ => fail DotError.RestoreFailed { msg: "cannot create ${bdir}" } }
+    let dst: str = "${bdir}/${name}-${stamp}"
+    let from: Vec<u8> = std.bytes.of_str(local)
+    let to: Vec<u8> = std.bytes.of_str(dst)
+    try { std.os.rename_bytes(from.view_of(), to.view_of())? } catch { _ => fail DotError.RestoreFailed { msg: "cannot move ${local} to the backups dir" } }
+    .Some(dst)
+}
+
+/// Keeps at most `keep` backup directories for one source: the oldest ones
+/// beyond the limit are deleted. Backup names end in a sortable timestamp, so
+/// lexicographic order is chronological.
+pub fn prune_backups(name: str, keep: u64) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { DotError } {
+    let bdir: str = backups_dir()?
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(bdir)? } catch { std.sys.IoError { .. } => return }
+    let mine: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("${name}-") {
+            mine.push("${e.name}")
+        }
+    }
+    let sorted: Vec<str> = mine
+    sorted.sort()
+    // The newest are the last `keep` entries; everything before goes.
+    let excess: u64 = if sorted.len() > keep { sorted.len() - keep } else { 0 }
+    let i: u64 = 0
+    while i < excess {
+        remove_tree("${bdir}/${sorted[i]}")?
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "glob_match handles the deny-list pattern shapes" {
+    assert glob_match("*.pem", "cert.pem")
+    assert glob_match("*.pem", "deep/dir/cert.pem")
+    assert glob_match("*.key", "id_server.key")
+    assert glob_match("*token*", "ghp_token_backup")
+    assert glob_match("*token*", "tokens")
+    assert glob_match("credentials*", "credentials.json")
+    assert glob_match("id_*", "id_ed25519")
+    assert glob_match(".env", ".env")
+    assert glob_match(".env", ".env.local") == false
+    assert glob_match("*.bak", "notes.txt") == false
+    assert glob_match("*", "anything at all")
+    assert glob_match("", "")
+    assert glob_match("a*b", "axxb")
+    assert glob_match("a*b", "ab")
+    assert glob_match("a*b*c", "xxxyyyzzz") == false
+}
+
+test "path_denied applies the default deny list and allow overrides" {
+    let allow: [str] = []
+    assert path_denied(".env", DEFAULT_DENY, allow)
+    assert path_denied("keys/server.pem", DEFAULT_DENY, allow)
+    assert path_denied("notes/token-notes.txt", DEFAULT_DENY, allow)
+    assert path_denied(".git/config", DEFAULT_DENY, allow)
+    assert path_denied("main.lua", DEFAULT_DENY, allow) == false
+    // The allow list overrides the deny list for exactly its paths.
+    let allow2: [str] = ["notes/token-notes.txt", "*.keep.pem"]
+    assert path_denied("notes/token-notes.txt", DEFAULT_DENY, allow2) == false
+    assert path_denied("other/token.txt", DEFAULT_DENY, allow2)
+    assert path_denied("deep/secret.keep.pem", DEFAULT_DENY, allow2) == false
+}
+
+test "fingerprints are stable, content-sensitive and order-invariant" {
+    let hello: Vec<u8> = std.bytes.of_str("hello")
+    let world: Vec<u8> = std.bytes.of_str("world")
+    let world2: Vec<u8> = std.bytes.of_str("world2")
+    let a: TreeFile = TreeFile { rel: "a.txt", hash: sha256_hex(hello.view_of()) }
+    let b: TreeFile = TreeFile { rel: "b.txt", hash: sha256_hex(world.view_of()) }
+    let fp1: str = content_fingerprint([a.clone(), b.clone()])
+    let fp2: str = content_fingerprint([b.clone(), a.clone()])
+    assert fp1 == fp2
+    assert fp1.len() == 64
+    // Changing one file changes the fingerprint.
+    let b2: TreeFile = TreeFile { rel: "b.txt", hash: sha256_hex(world2.view_of()) }
+    assert content_fingerprint([a.clone(), b2]) != fp1
+    // Renaming changes it too (the relpath is part of the line).
+    let a2: TreeFile = TreeFile { rel: "a2.txt", hash: a.hash }
+    assert content_fingerprint([a2, b]) != fp1
+    // The empty tree has its own stable fingerprint.
+    assert content_fingerprint([]) == sha256_hex([])
+}
+
+test "parse_manifest_json round-trips the written manifest" {
+    let entries: Vec<(str, ManifestEntry)> = [
+        ("mangowm", ManifestEntry { fingerprint: "aa11", synced_at: "2027-01-01T12:00:00", commit: "beef" }),
+        ("kitty", ManifestEntry { fingerprint: "cc22", synced_at: "2027-01-01T12:00:00", commit: "" }),
+    ]
+    let text: str = manifest_json(entries)
+    let back: Vec<(str, ManifestEntry)> = parse_manifest_json(text)
+    assert back.len() == 2
+    assert back[0] == ("mangowm", ManifestEntry { fingerprint: "aa11", synced_at: "2027-01-01T12:00:00", commit: "beef" })
+    assert back[1] == ("kitty", ManifestEntry { fingerprint: "cc22", synced_at: "2027-01-01T12:00:00", commit: "" })
+    // Empty and garbage input parse to nothing.
+    assert parse_manifest_json("").len() == 0
+    assert parse_manifest_json("not json at all").len() == 0
+}
+
+test "manifest_same_content ignores synced_at and commit but not fingerprints" {
+    let a: Vec<(str, ManifestEntry)> = [("x", ManifestEntry { fingerprint: "f1", synced_at: "t1", commit: "c1" })]
+    let same_but_later: Vec<(str, ManifestEntry)> = [("x", ManifestEntry { fingerprint: "f1", synced_at: "t2", commit: "c9" })]
+    assert manifest_same_content(a, same_but_later)
+    let other_fp: Vec<(str, ManifestEntry)> = [("x", ManifestEntry { fingerprint: "f2", synced_at: "t1", commit: "c1" })]
+    assert manifest_same_content(a, other_fp) == false
+    let empty: Vec<(str, ManifestEntry)> = []
+    assert manifest_same_content(empty, empty)
+    assert manifest_same_content(empty, a) == false
+}
+
+test "sha256_hex matches the well-known digests" {
+    let hello: Vec<u8> = std.bytes.of_str("hello")
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(hello.view_of()) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+}
+
+test "basename takes the last path component" {
+    assert basename("~/.config/mango") == "mango"
+    assert basename("file.txt") == "file.txt"
+    assert basename("a/b/") == ""
+    assert basename("") == ""
+}
+
+test "manifest_json escapes names and keeps the shape" {
+    let entries: Vec<(str, ManifestEntry)> = [("mangowm", ManifestEntry { fingerprint: "ab12", synced_at: "2027-01-01T12:00:00", commit: "deadbeef" })]
+    let text: str = manifest_json(entries)
+    assert text.contains("\"mangowm\": { \"fingerprint\": \"ab12\"")
+    assert text.contains("\"version\": 1")
+    // A quote or backslash in a name is escaped, not broken out.
+    let nasty: Vec<(str, ManifestEntry)> = [("we\"ird", ManifestEntry { fingerprint: "x", synced_at: "t", commit: "c" })]
+    let t2: str = manifest_json(nasty)
+    assert t2.contains("we\\\"ird")
+}
+
+test "state text round-trips and direction logic covers every verdict" {
+    let st: StateFile = StateFile {
+        entries: [("mangowm", SourceState { local_fp: "aabbccdd11223344", remote_fp: "aabbccdd11223344", synced_at: "2027-01-01T12:00:00" })],
+    }
+    let back: StateFile = parse_state_text(state_text(st))
+    let got: Option<SourceState> = state_of_name(back, "mangowm")
+    assert got.is_some()
+    let g: SourceState = match got { .Some(s) => s, .None => SourceState { local_fp: "", remote_fp: "", synced_at: "" } }
+    assert g.local_fp == "aabbccdd11223344"
+    assert g.remote_fp == "aabbccdd11223344"
+    assert g.synced_at == "2027-01-01T12:00:00"
+    // Never synced before: new.
+    assert sync_state_of("x", "x", .None) == .New
+    // Nothing moved since the last sync.
+    assert sync_state_of("aabbccdd11223344", "aabbccdd11223344", got) == .UpToDate
+    // Local moved, remote did not.
+    assert sync_state_of("deadbeef00000000", "aabbccdd11223344", got) == .LocalNewer
+    // Remote moved, local did not.
+    assert sync_state_of("aabbccdd11223344", "deadbeef00000000", got) == .RemoteNewer
+    // Both moved.
+    assert sync_state_of("deadbeef00000000", "cafebabecafebabe", got) == .BothChanged
+    assert sync_state_label(.LocalNewer) == "local newer (push)"
+    assert fp_short("aabbccdd11223344") == "aabbccdd"
+    assert fp_short("") == "—"
+}
+
+test "parse_state_text ignores damaged lines" {
+    let st: StateFile = parse_state_text("sync: broken line without fields\nsync: ok local=aa remote=bb at=cc\nrandom noise\n")
+    assert st.entries.len() == 1
+    let got: Option<SourceState> = state_of_name(st, "ok")
+    assert got.is_some()
+    assert state_of_name(st, "broken") == .None
+}
+
+test "scan_tree denies listed paths and reports them by path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let tmp: std.test.TempDir = std.test.TempDir.new()?
+        let base: str = tmp.keep()
+        std.sys.Fs.make_dir_all("${base}/sub")?
+        std.sys.Fs.write("${base}/keep.txt", std.bytes.of_str("data"))?
+        std.sys.Fs.write("${base}/sub/other.txt", std.bytes.of_str("data"))?
+        std.sys.Fs.write("${base}/.env", std.bytes.of_str("SECRET=1"))?
+        std.sys.Fs.write("${base}/sub/keys.pem", std.bytes.of_str("KEY"))?
+        let scan: TreeScan = scan_tree(base, DEFAULT_DENY, [])?
+        assert scan.files.len() == 2
+        assert scan.files[0].rel == "keep.txt"
+        assert scan.files[1].rel == "sub/other.txt"
+        assert scan.skipped.len() == 2
+        assert scan.skipped.contains(".env")
+        assert scan.skipped.contains("sub/keys.pem")
+        // The fingerprint covers exactly the allowed files.
+        let fp: str = content_fingerprint(scan.files)
+        assert fp == folder_fingerprint(base, DEFAULT_DENY, [])?
+    }
+}
+
+test "sync_into replaces content and propagates deletions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.os.Libc } {
+        let tmp_src: std.test.TempDir = std.test.TempDir.new()?
+        let src: str = tmp_src.keep()
+        let tmp_dst: std.test.TempDir = std.test.TempDir.new()?
+        let dst: str = tmp_dst.keep()
+        std.sys.Fs.make_dir_all("${src}/sub")?
+        std.sys.Fs.write("${src}/keep.txt", std.bytes.of_str("one"))?
+        std.sys.Fs.write("${src}/sub/gone.txt", std.bytes.of_str("two"))?
+        std.sys.Fs.write("${src}/.env", std.bytes.of_str("SECRET=1"))?
+        let first: SyncReport = sync_into(src, "${dst}/mango", DEFAULT_DENY, [])?
+        assert first.copied == 2
+        assert first.skipped_paths.len() == 1
+        assert std.sys.Fs.exists("${dst}/mango/keep.txt")?
+        assert std.sys.Fs.exists("${dst}/mango/sub/gone.txt")?
+        // Local change + deletion: propagate both.
+        std.sys.Fs.write("${src}/keep.txt", std.bytes.of_str("one-changed"))?
+        let owned: Vec<u8> = std.bytes.of_str("${src}/sub/gone.txt")
+        let unlinked: std.Result<(), std.os.Errno> = try { .Ok(std.os.unlink_bytes(owned.view_of())?) } catch { e => .Err(e) }
+        let _ = unlinked
+        let second: SyncReport = sync_into(src, "${dst}/mango", DEFAULT_DENY, [])?
+        assert second.copied == 1
+        assert second.removed == 1
+        assert std.sys.Fs.exists("${dst}/mango/sub/gone.txt")? == false
+        let text: str = std.sys.Fs.read_text("${dst}/mango/keep.txt")?
+        assert text == "one-changed"
+    }
+}
+
+test "move_to_backup relocates the folder and prune keeps the newest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.os.Libc } {
+        let tmp: std.test.TempDir = std.test.TempDir.new()?
+        let base: str = tmp.keep()
+        let home: str = "${base}/home"
+        let cfg: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "${home}")])?
+        provide { std.sys.Env.Fixed(cfg) } {
+            let local: str = "${home}/.config/mango"
+            std.sys.Fs.make_dir_all(local)?
+            std.sys.Fs.write("${local}/config", std.bytes.of_str("x"))?
+            // First restore: the folder moves to a timestamped backup.
+            let b1: Option<str> = move_to_backup(local, "mangowm", "20270101-120000")?
+            assert b1.is_some()
+            assert std.sys.Fs.exists(local)? == false
+            assert std.sys.Fs.exists("${b1 ?? ""}/config")?
+            // A second restore adds another backup; prune keeps only one.
+            std.sys.Fs.make_dir_all(local)?
+            std.sys.Fs.write("${local}/config", std.bytes.of_str("y"))?
+            let _ = move_to_backup(local, "mangowm", "20270102-120000")?
+            prune_backups("mangowm", 1)?
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(backups_dir())?
+            let count: u64 = 0
+            for e in entries {
+                if e.name.starts_with("mangowm-") {
+                    assert e.name == "mangowm-20270102-120000"
+                    count = count + 1
+                }
+            }
+            assert count == 1
+        }
+    }
+}

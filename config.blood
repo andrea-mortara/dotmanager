@@ -1,0 +1,502 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// User configuration: ~/.config/dotmanager/config.yml
+//
+// One flat file holds every setting, in the same flat `key: value` subset
+// pvetop uses (`#` comments; `key = value` lines are accepted too, which also
+// makes hand-written conf-style edits readable). CLI flags win over the file,
+// the file wins over the built-in defaults.
+//
+// The file can hold the https token, so `save_config` relies on
+// `std.sys.Fs.write` creating it with mode 0600 (and keeping 0600 on rewrites).
+// ---------------------------------------------------------------------------
+
+/// The repo name used when the config does not say otherwise.
+pub const DEFAULT_REPO: str = "dotmanager-dotfiles"
+/// Backups kept per source when the config does not say otherwise.
+pub const DEFAULT_KEEP_BACKUPS: u64 = 5
+
+/// Every field is optional; `.None` means "fall back to the default".
+pub struct Config {
+    /// Private repo name created on first push (default: dotmanager-dotfiles).
+    pub repo: Option<str>,
+    /// Auth backend: "gh" (default, uses gh's credentials) or "https" (token).
+    pub auth_mode: Option<str>,
+    /// Full origin URL (or a local path for tests); overrides repo creation.
+    pub origin: Option<str>,
+    /// GitHub user, used to build the origin URL in https mode without one.
+    pub user: Option<str>,
+    /// How many restore backups to keep per source (default 5).
+    pub keep_backups: Option<u64>,
+    /// https token; only read in https mode, never printed, never committed.
+    pub token: Option<str>,
+    /// Enabled sources as name=path pairs, in selection order.
+    pub sources: Vec<(str, str)>,
+    /// Extra deny patterns beyond the built-in default deny list.
+    pub excludes: Vec<str>,
+    /// Allow-list patterns that override the deny list for matching paths.
+    pub allows: Vec<str>,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        repo: .None,
+        auth_mode: .None,
+        origin: .None,
+        user: .None,
+        keep_backups: .None,
+        token: .None,
+        sources: [],
+        excludes: [],
+        allows: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths (everything resolves under $HOME; nothing hardcodes the owner's home)
+// ---------------------------------------------------------------------------
+
+pub fn home() -> str needs { std.sys.Env } fails { DotError } {
+    match std.sys.home_dir_for(.Posix) {
+        .Some(h) => h,
+        .None => fail DotError.NoHome,
+    }
+}
+
+/// Expands a leading `~/` to the home directory; anything else passes through.
+pub fn expand_home(s: str) -> str needs { std.sys.Env } fails { DotError } {
+    if s.len() >= 2 && s[0..2] == "~/" {
+        let h: str = home()?
+        return "${h}${s[1..]}"
+    }
+    // A fresh owned copy: the borrowed parameter must not escape as owned.
+    "${s}"
+}
+
+/// The same path the way a person writes it: `~` for anything under $HOME.
+/// Display only — saved settings keep the expanded form.
+pub fn display_path(p: str) -> str needs { std.sys.Env } fails { DotError } {
+    let h: str = home()?
+    if p.len() <= h.len() {
+        if p == h {
+            return "~"
+        }
+        return "${p}"
+    }
+    if "${p[0..h.len()]}" == h && p[h.len()..h.len() + 1] == "/" {
+        return "~${p[h.len()..]}"
+    }
+    "${p}"
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, home()?, ".config/dotmanager")
+}
+
+pub fn config_path() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, config_dir()?, "config.yml")
+}
+
+/// The tool's own data dir: ~/.local/share/dotmanager (clone, state, backups).
+pub fn data_dir() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, home()?, ".local/share/dotmanager")
+}
+
+pub fn repo_dir() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, data_dir()?, "repo")
+}
+
+pub fn state_path() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, data_dir()?, "state.yml")
+}
+
+pub fn backups_dir() -> str needs { std.sys.Env } fails { DotError } {
+    std.path.join_in(.Posix, data_dir()?, "backups")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing the flat subset
+// ---------------------------------------------------------------------------
+
+/// Drops a trailing ` # comment` from an unquoted value (YAML needs the space
+/// before the `#`; a `#` inside a value such as a token stays).
+fn strip_comment(v: str) -> str {
+    match std.text.find_sub_in(v, 0, v.len(), " #") {
+        .Some(ix) => "${v[0..ix]}".trim(),
+        .None => v,
+    }
+}
+
+/// The value part of one `key: value` line, dequoted and comment-free.
+fn clean_value(raw: str) -> str {
+    let v: str = raw.trim()
+    if v.len() > 0 && v[0..1] == "\"" {
+        match std.text.find_sub_in(v, 1, v.len(), "\"") {
+            // A quoted value ends at its closing quote; anything after is a comment.
+            .Some(ix) => "${v[1..ix]}",
+            // Unterminated quote: take the whole rest rather than losing the value.
+            .None => "${v[1..]}",
+        }
+    } else {
+        strip_comment(v)
+    }
+}
+
+/// The index of the key/value separator: the first `:` or `=`, whichever comes
+/// first. Comparing positions keeps `origin=https://host/x.git` from splitting
+/// at the colon inside the URL.
+fn sep_index(t: str) -> Option<u64> {
+    let colon: Option<u64> = std.text.find_sub_in(t, 0, t.len(), ":")
+    let eq: Option<u64> = std.text.find_sub_in(t, 0, t.len(), "=")
+    match colon {
+        .Some(c) => match eq {
+            .Some(e) => if c < e { .Some(c) } else { .Some(e) },
+            .None => .Some(c),
+        },
+        .None => eq,
+    }
+}
+
+/// The outcome of parsing: the settings plus warnings about lines that were
+/// not understood. Warnings never abort a run.
+pub struct ConfigParse {
+    pub cfg: Config,
+    pub warns: Vec<str>,
+}
+
+/// Parses the flat YAML/conf subset. A bad line keeps its default and is
+/// reported in `warns`. `source:` lines carry `name=path` pairs.
+pub fn parse_config_text(text: str) -> ConfigParse {
+    let cfg: Config = default_config()
+    let warns: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let t: str = line.trim()
+        if t == "" {
+            ()
+        } else if t[0..1] == "#" {
+            ()
+        } else {
+            match sep_index(t) {
+                .None => warns.push("ignoring line without ':' or '=': ${t}"),
+                .Some(ix) => {
+                    let key: str = "${t[0..ix]}".trim()
+                    let val: str = clean_value("${t[ix + 1..]}")
+                    if key == "repo" {
+                        if val != "" {
+                            cfg.repo = .Some(val)
+                        }
+                    } else if key == "auth_mode" {
+                        if val == "gh" || val == "https" {
+                            cfg.auth_mode = .Some(val)
+                        } else {
+                            warns.push("auth_mode must be gh or https: ${val}")
+                        }
+                    } else if key == "origin" {
+                        if val != "" {
+                            cfg.origin = .Some(val)
+                        }
+                    } else if key == "user" {
+                        if val != "" {
+                            cfg.user = .Some(val)
+                        }
+                    } else if key == "keep_backups" {
+                        let parsed: Option<u64> = try { .Some(std.num.parse_u64(val)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+                        match parsed {
+                            .Some(v) => cfg.keep_backups = .Some(v),
+                            .None => warns.push("keep_backups is not a number: ${val}"),
+                        }
+                    } else if key == "token" {
+                        if val != "" {
+                            cfg.token = .Some(val)
+                        }
+                    } else if key == "source" {
+                        // name=path; the path may itself contain '=' characters.
+                        match std.text.find_sub_in(val, 0, val.len(), "=") {
+                            .None => warns.push("source needs name=path: ${val}"),
+                            .Some(eq) => {
+                                let name: str = "${val[0..eq]}".trim()
+                                let path: str = "${val[eq + 1..]}".trim()
+                                if name == "" || path == "" {
+                                    warns.push("source needs a name and a path: ${val}")
+                                } else {
+                                    cfg.sources.push((name, path))
+                                }
+                            },
+                        }
+                    } else if key == "exclude" {
+                        if val != "" {
+                            cfg.excludes.push(val)
+                        }
+                    } else if key == "allow" {
+                        if val != "" {
+                            cfg.allows.push(val)
+                        }
+                    } else {
+                        warns.push("unknown key: ${key}")
+                    }
+                },
+            }
+        }
+    }
+    ConfigParse { cfg, warns }
+}
+
+// ---------------------------------------------------------------------------
+// Resolved values
+// ---------------------------------------------------------------------------
+
+pub fn resolved_repo(cfg: Config) -> str {
+    match cfg.repo {
+        .Some(r) => "${r}",
+        .None => DEFAULT_REPO.clone(),
+    }
+}
+
+pub fn resolved_auth_mode(cfg: Config) -> str {
+    match cfg.auth_mode {
+        .Some(a) => "${a}",
+        .None => "gh",
+    }
+}
+
+pub fn resolved_keep_backups(cfg: Config) -> u64 {
+    match cfg.keep_backups {
+        .Some(k) => k,
+        .None => DEFAULT_KEEP_BACKUPS,
+    }
+}
+
+/// The origin URL to push to: the configured `origin`, or (https mode, user
+/// known) the constructed GitHub URL. `.None` means gh mode should create it.
+pub fn resolved_origin(cfg: Config) -> Option<str> needs { std.sys.Env } fails { DotError } {
+    match cfg.origin {
+        .Some(o) => return .Some(expand_home(o)?),
+        .None => (),
+    }
+    match cfg.user {
+        .Some(u) => {
+            let repo_name: str = resolved_repo(cfg)
+            return .Some("https://github.com/${u}/${repo_name}.git")
+        },
+        .None => (),
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Load and save
+// ---------------------------------------------------------------------------
+
+/// Reads a file whose absence is normal; any read failure counts as absent.
+fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+/// Reads the saved settings; `None` means "no config file exists" — the
+/// first-run wizard's cue. Warnings about bad lines go to stderr.
+pub fn load_saved() -> Option<Config> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    match read_optional(config_path()?) {
+        .Some(t) => {
+            let parsed: ConfigParse = parse_config_text(t)
+            for w in parsed.warns {
+                std.sys.Stdio.eprintln("dotmanager: config: ${w}")
+            }
+            .Some(parsed.cfg)
+        },
+        .None => .None,
+    }
+}
+
+fn q(s: str) -> str { "\"${s}\"" }
+
+/// The full config file text: every setting present and commented, so the
+/// file documents itself for whoever edits it next.
+pub fn config_text(cfg: Config) -> str {
+    let out: str = "# dotmanager configuration\n"
+    out = "${out}# Created by the first-run wizard; edit here or run `dotmanager --setup`.\n"
+    out = "${out}# This file can hold the https token and is stored with mode 600.\n"
+    out = "${out}# Never commit it to a repository.\n"
+    out = "${out}\n"
+    out = "${out}repo: ${q(resolved_repo(cfg))}\n"
+    out = "${out}auth_mode: ${q(resolved_auth_mode(cfg))}\n"
+    out = "${out}# origin overrides repo creation: a full URL or a local path.\n"
+    out = "${out}origin: ${q(match cfg.origin { .Some(o) => o, .None => "" })}\n"
+    out = "${out}# user builds the origin URL in https mode: https://github.com/<user>/<repo>.git\n"
+    out = "${out}user: ${q(match cfg.user { .Some(u) => u, .None => "" })}\n"
+    out = "${out}keep_backups: ${resolved_keep_backups(cfg)}\n"
+    out = "${out}# https token (auth_mode: https); read from DOTMANAGER_TOKEN first.\n"
+    out = "${out}token: ${q(match cfg.token { .Some(t) => t, .None => "" })}\n"
+    for (name, path) in cfg.sources {
+        out = "${out}source: ${q("${name}=${path}")}\n"
+    }
+    for x in cfg.excludes {
+        out = "${out}exclude: ${q(x)}\n"
+    }
+    for a in cfg.allows {
+        out = "${out}allow: ${q(a)}\n"
+    }
+    out
+}
+
+/// Writes the settings to ~/.config/dotmanager/config.yml. `std.sys.Fs.write`
+/// creates the file with mode 0600 and keeps the mode on rewrites, which is
+/// what a token-bearing file must have.
+pub fn save_config(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env } fails { DotError } {
+    let dir: str = config_dir()?
+    let dir_exists: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        // 0o700 = 448: private even before umask. Falls back to a plain
+        // mkdir -p when the mode-creating call is refused.
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !made {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail DotError.Config { msg: "cannot create ${dir}" } }
+        }
+    }
+    let path: str = config_path()?
+    try { std.sys.Fs.write(path, std.bytes.of_str(config_text(cfg)))? } catch { _ => fail DotError.Config { msg: "cannot write ${path}" } }
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parse_config_text reads every key" {
+    let text: str = "# dotmanager settings\nrepo: \"my-dotfiles\"\nauth_mode: \"https\"\norigin: \"https://github.com/x/y.git\"\nuser: x\nkeep_backups: 7\ntoken: \"ghp_secret\"\nsource: \"mangowm=~/.config/mango\"\nsource: \"pvetop=~/pvetop\"\nexclude: \"*.bak\"\nallow: \"notes/token-notes.md\"\n"
+    let parsed: ConfigParse = parse_config_text(text)
+    assert parsed.warns.len() == 0
+    assert parsed.cfg.repo == .Some("my-dotfiles")
+    assert parsed.cfg.auth_mode == .Some("https")
+    assert parsed.cfg.origin == .Some("https://github.com/x/y.git")
+    assert parsed.cfg.user == .Some("x")
+    assert parsed.cfg.keep_backups == .Some(7)
+    assert parsed.cfg.token == .Some("ghp_secret")
+    assert parsed.cfg.sources.len() == 2
+    assert parsed.cfg.sources[0] == ("mangowm", "~/.config/mango")
+    assert parsed.cfg.excludes == ["*.bak"]
+    assert parsed.cfg.allows == ["notes/token-notes.md"]
+}
+
+test "parse_config_text accepts conf-style key = value lines" {
+    let text: str = "repo = my-files\nauth_mode = gh\nkeep_backups=3\nsource = neovim=~/.config/nvim\n"
+    let parsed: ConfigParse = parse_config_text(text)
+    assert parsed.warns.len() == 0
+    assert parsed.cfg.repo == .Some("my-files")
+    assert parsed.cfg.keep_backups == .Some(3)
+    // The '=' inside "key = value" must not eat the '=' of name=path.
+    assert parsed.cfg.sources[0] == ("neovim", "~/.config/nvim")
+}
+
+test "parse_config_text keeps URLs intact with the = separator" {
+    // origin=https://host:8006/x.git — the first '=' is the separator, and the
+    // colons inside the URL are part of the value.
+    let parsed: ConfigParse = parse_config_text("origin = https://host:8006/x.git\n")
+    assert parsed.warns.len() == 0
+    assert parsed.cfg.origin == .Some("https://host:8006/x.git")
+}
+
+test "parse_config_text warns on bad lines but keeps going" {
+    let text: str = "color = \"blue\"\nkeep_backups = abc\nauth_mode = ssh\nsource = missing-eq\nrepo = ok\n"
+    let parsed: ConfigParse = parse_config_text(text)
+    // color unknown, keep_backups not a number, auth_mode bad value, source malformed.
+    assert parsed.warns.len() == 4
+    assert parsed.cfg.repo == .Some("ok")
+    assert parsed.cfg.auth_mode == .None
+    assert parsed.cfg.keep_backups == .None
+}
+
+test "parse_config_text ignores blank lines and comments" {
+    let parsed: ConfigParse = parse_config_text("\n\n# comment\n   # indented\nrepo: a\n")
+    assert parsed.warns.len() == 0
+    assert parsed.cfg.repo == .Some("a")
+}
+
+test "clean_value keeps tokens intact and strips inline comments" {
+    assert clean_value(" ghp_abc123 ") == "ghp_abc123"
+    assert clean_value("https://x/y.git # my origin") == "https://x/y.git"
+    assert clean_value("\"quoted value\"  # note") == "quoted value"
+}
+
+test "resolved values fill the defaults" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/test")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        let cfg: Config = default_config()
+        assert resolved_repo(cfg) == DEFAULT_REPO
+        assert resolved_auth_mode(cfg) == "gh"
+        assert resolved_keep_backups(cfg) == 5
+        assert resolved_origin(cfg)? == .None
+        let cfg2: Config = Config {
+            repo: .None,
+            auth_mode: .None,
+            origin: .None,
+            user: .Some("andrea"),
+            keep_backups: .None,
+            token: .None,
+            sources: [],
+            excludes: [],
+            allows: [],
+        }
+        assert resolved_origin(cfg2)? == .Some("https://github.com/andrea/dotmanager-dotfiles.git")
+    }
+}
+
+test "display_path shows home paths with a tilde" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/test")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert display_path("/home/test/.config/kitty")? == "~/.config/kitty"
+        assert display_path("/etc/hosts")? == "/etc/hosts"
+        assert display_path("/home/test")? == "~"
+        // A sibling directory must not be mistaken for the home prefix.
+        assert display_path("/home/testing")? == "/home/testing"
+    }
+}
+
+test "config_text round-trips through the parser" {
+    let cfg: Config = Config {
+        repo: .Some("my-files"),
+        auth_mode: .Some("https"),
+        origin: .Some("/srv/bare.git"),
+        user: .None,
+        keep_backups: .Some(9),
+        token: .Some("tok"),
+        sources: [("mangowm", "~/.config/mango"), ("kitty", "~/x=y")],
+        excludes: ["*.bak"],
+        allows: ["keep/token.md"],
+    }
+    let back: Config = parse_config_text(config_text(cfg)).cfg
+    assert back.repo == .Some("my-files")
+    assert back.auth_mode == .Some("https")
+    assert back.origin == .Some("/srv/bare.git")
+    assert back.keep_backups == .Some(9)
+    assert back.token == .Some("tok")
+    // A path containing '=' must survive the name=path round-trip.
+    assert back.sources.len() == 2
+    assert back.sources[0] == ("mangowm", "~/.config/mango")
+    assert back.sources[1] == ("kitty", "~/x=y")
+    assert back.excludes == ["*.bak"]
+    assert back.allows == ["keep/token.md"]
+}
+
+test "save_config and load_saved round-trip through the filesystem" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/test")])?
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Fixed(env_map) } {
+        let cfg: Config = default_config()
+        cfg.sources.push(("mangowm", "~/.config/mango"))
+        let path: str = save_config(cfg)?
+        assert path == "/home/test/.config/dotmanager/config.yml"
+        let text: str = std.sys.Fs.read_text(path)?
+        assert text.contains("source: \"mangowm=~/.config/mango\"")
+        let back: Option<Config> = load_saved()?
+        assert back.is_some()
+        let resolved: Config = match back {
+            .Some(c) => c,
+            .None => default_config(),
+        }
+        assert resolved_repo(resolved) == DEFAULT_REPO
+        assert resolved.sources.len() == 1
+    }
+}

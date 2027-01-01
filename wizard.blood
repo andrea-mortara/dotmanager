@@ -1,0 +1,462 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// First-run wizard
+//
+// Runs before the first sync whenever ~/.config/dotmanager/config.yml is
+// missing (or `--setup` is given). Two faces, one outcome:
+//
+// - On a TTY, a full-screen checklist in pvetop's visual language: fixed
+//   truecolor dots on #0f1216, amber selection bar, Space toggles, Enter
+//   continues into an "add more sources" loop whose empty Enter saves and
+//   continues.
+// - Everywhere else (pipes, CI, the smoke tests), numbered prompts on stderr
+//   answered line by line from stdin.
+//
+// The wizard only collects the source selection; saving the config and the
+// "restore all now" offer that follows a populated repo belong to main.
+// ---------------------------------------------------------------------------
+
+pub struct WizardResult {
+    /// The accepted sources as name=path pairs, in selection order.
+    pub sources: Vec<(str, str)>,
+    /// True when the user cancelled (q / Esc-out / Ctrl+D on a prompt).
+    pub cancelled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Line input (non-TTY mode)
+// ---------------------------------------------------------------------------
+
+/// Prints the prompt on stderr and reads one line from stdin through the
+/// shared `StdinLineReader` (it buffers whatever the OS read brought along,
+/// so piped multi-line answers survive prompt after prompt). `None` on EOF
+/// (Ctrl+D, a closed pipe, or a read error): the caller treats it as "user
+/// gave up". Never fails: a broken stream is just a cancelled wizard.
+fn ask_line(move prompt: str, mut reader: std.io.StdinLineReader) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${prompt}")
+    let outcome: std.Option<str> = try { reader.next_line()? } catch { _ => .None }
+    match outcome {
+        .Some(s) => .Some("${s.trim()}"),
+        .None => .None,
+    }
+}
+
+/// Parses the numbered toggle answer: "2,5" flips entries 2 and 5; an empty
+/// answer keeps everything checked. Unknown numbers are reported and skipped.
+fn parse_toggles(text: str, count: u64) -> (Vec<u64>, Vec<str>) {
+    let picks: Vec<u64> = []
+    let bad: Vec<str> = []
+    for part in std.text.split(text, ",") {
+        let p: str = part.trim()
+        if p == "" {
+            continue
+        }
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(p)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+        match parsed {
+            .Some(n) => {
+                if n >= 1 && n <= count {
+                    picks.push(n - 1)
+                } else {
+                    bad.push("${p} is out of range")
+                }
+            },
+            .None => bad.push("${p} is not a number"),
+        }
+    }
+    (picks, bad)
+}
+
+// ---------------------------------------------------------------------------
+// Numbered (non-TTY) mode
+// ---------------------------------------------------------------------------
+
+/// The numbered wizard: lists every detected source with its number, asks
+/// which to drop, then loops on "another path?" until an empty answer saves
+/// everything. Prompts go to stderr so they stay visible when stdout is
+/// redirected; answers are read line by line from stdin.
+fn run_numbered_wizard(detected: Vec<DetectedSource>, initial: Vec<(str, str)>) -> WizardResult needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { DotError } {
+    // One reader for the whole wizard: it buffers whatever a read brings in,
+    // so every prompt after the first still sees its own answer.
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+    std.sys.Stdio.eprintln("dotmanager — first run")
+    std.sys.Stdio.eprintln("Let's pick the sources to sync to your private dotfiles repo.")
+    std.sys.Stdio.eprintln("Ctrl+D cancels at any prompt.")
+    // The checklist starts as detected sources plus anything the saved config
+    // already had, all checked.
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let checked: Vec<bool> = []
+    for d in detected {
+        names.push("${d.name}")
+        paths.push("${d.path}")
+        checked.push(true)
+    }
+    for (n, p) in initial {
+        if !contains_name(names, n) {
+            names.push("${n}")
+            paths.push(expand_home(p)?)
+            checked.push(true)
+        }
+    }
+    if names.len() == 0 {
+        std.sys.Stdio.eprintln("no default sources found under $$HOME; use the add-more loop below")
+    }
+    std.sys.Stdio.eprintln("Sources (all enabled by default):")
+    let i: u64 = 0
+    while i < names.len() {
+        std.sys.Stdio.eprintln("  ${i + 1}) ${names[i]}  ${display_path(paths[i])?}")
+        i = i + 1
+    }
+    match ask_line("Toggle numbers to drop (comma separated, empty keeps all): ", mut reader) {
+        .None => return WizardResult { sources: [], cancelled: true },
+        .Some(answer) => {
+            let (picks, bad) = parse_toggles(answer, names.len())
+            for b in bad {
+                std.sys.Stdio.eprintln("  ${b}")
+            }
+            for p in picks {
+                checked[p] = false
+            }
+        },
+    }
+    // Add-more loop: an empty answer saves and continues.
+    let done: bool = false
+    while !done {
+        match ask_line("add another source path (empty to save all and continue): ", mut reader) {
+            .None => return WizardResult { sources: [], cancelled: true },
+            .Some(raw) => {
+                if raw == "" {
+                    done = true
+                } else {
+                    let expanded: str = expand_home(raw)?
+                    let exists: bool = try { std.sys.Fs.exists(expanded)? } catch { std.sys.IoError { .. } => false }
+                    if !exists {
+                        std.sys.Stdio.eprintln("  no such path: ${expanded}")
+                    } else {
+                        let name: str = unique_name(expanded, names)
+                        std.sys.Stdio.eprintln("  added ${name} -> ${expanded}")
+                        names.push(name)
+                        paths.push(expanded)
+                        checked.push(true)
+                    }
+                }
+            },
+        }
+    }
+    let sources: Vec<(str, str)> = []
+    i = 0
+    while i < names.len() {
+        if checked[i] {
+            sources.push(("${names[i]}", "${paths[i]}"))
+        }
+        i = i + 1
+    }
+    WizardResult { sources, cancelled: false }
+}
+
+fn contains_name(names: Vec<str>, n: str) -> bool {
+    for x in names {
+        if x == n {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// TUI mode
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum WPhase {
+    /// The source checklist.
+    Checklist
+    /// The "add more sources" input loop.
+    AddMore
+}
+
+/// Checklist row count the TUI keeps visible before it scrolls.
+const WROWS: u64 = 18
+
+/// The full-screen wizard on a TTY. The terminal host opens the alternate
+/// screen and raw mode; `defer` closes it on every exit path, so a panic or a
+/// cancel still restores the terminal.
+fn run_tui_wizard(detected: Vec<DetectedSource>, initial: Vec<(str, str)>) -> WizardResult needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs } fails { DotError } {
+    let host: terminal.Host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    defer terminal.Host.close(move host)
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    let checked: Vec<bool> = []
+    for d in detected {
+        names.push("${d.name}")
+        paths.push("${d.path}")
+        checked.push(true)
+    }
+    for (n, p) in initial {
+        if !contains_name(names, n) {
+            names.push("${n}")
+            paths.push(expand_home(p)?)
+            checked.push(true)
+        }
+    }
+    let phase: WPhase = .Checklist
+    let cursor: u64 = 0
+    let scroll: u64 = 0
+    let input: str = ""
+    let note: str = ""
+    let cancelled: bool = false
+    let finished: bool = false
+    let stream: terminal.InputStream = terminal.input_stream()
+    // The decoder is a pull reader over accumulated bytes: reads append here,
+    // decode drains events, compact_input drops the consumed prefix. Passing
+    // each read chunk alone would strand the cursor past a dead chunk.
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: [u8; 256] = [0u8; 256]
+    while !finished {
+        // One draw per frame, then one blocking read.
+        let frame: str = if phase == .Checklist {
+            wizard_checklist_frame(names, paths, checked, cursor, scroll, note)?
+        } else {
+            wizard_addmore_frame(input, note)
+        }
+        let bytes: Vec<u8> = std.bytes.of_str(frame)
+        let _ = terminal.Host.write(mut host, bytes.view_of())
+        terminal.compact_input(mut stream, mut rx)
+        let n: i64 = host.read(0, mut buf)
+        if n <= 0 {
+            // EOF or a closed terminal: cancel rather than loop forever.
+            cancelled = true
+            finished = true
+        } else {
+            rx.push_bytes(buf[0..n.to_u64()])
+            // Drain every complete event the buffer holds; .None ends the drain.
+            let draining: bool = true
+            while draining {
+                let ev: terminal.Event = terminal.decode(mut stream, rx.view_of(), host.now())
+                if ev is .None {
+                    draining = false
+                } else if ev is .Key { code, mods, kind, key, us_key } {
+                    if kind == terminal.KEY_RELEASE {
+                        continue
+                    }
+                    if phase == .Checklist {
+                        if code == terminal.KEY_ESCAPE || (code == 'q' && mods == 0) {
+                            cancelled = true
+                            finished = true
+                        } else if code == terminal.KEY_UP || (code == 'k' && mods == 0) {
+                            if cursor > 0 {
+                                cursor = cursor - 1
+                            }
+                        } else if code == terminal.KEY_DOWN || (code == 'j' && mods == 0) {
+                            if cursor + 1 < names.len() {
+                                cursor = cursor + 1
+                            }
+                        } else if code == ' ' && mods == 0 {
+                            if cursor < names.len() {
+                                checked[cursor] = !checked[cursor]
+                            }
+                        } else if code == terminal.KEY_ENTER {
+                            phase = .AddMore
+                            note = ""
+                        }
+                    } else {
+                        // AddMore phase: text editing on the path being typed.
+                        if code == terminal.KEY_ENTER {
+                            if input == "" {
+                                // The explicit save-and-continue action.
+                                finished = true
+                            } else {
+                                let expanded: str = expand_home(input)?
+                                let exists: bool = try { std.sys.Fs.exists(expanded)? } catch { std.sys.IoError { .. } => false }
+                                if !exists {
+                                    note = "no such path: ${expanded}"
+                                } else {
+                                    let name: str = unique_name(expanded, names)
+                                    note = "added ${name} -> ${expanded}"
+                                    names.push(name)
+                                    paths.push(expanded)
+                                    checked.push(true)
+                                }
+                                input = ""
+                            }
+                        } else if code == terminal.KEY_ESCAPE {
+                            phase = .Checklist
+                            note = ""
+                            input = ""
+                        } else if code == terminal.KEY_BACKSPACE {
+                            input = pop_last_scalar(input)
+                        } else if code >= 32 && code < 127 && mods == 0 {
+                            input = "${input}${std.text.from_scalar(code)}"
+                        }
+                    }
+                }
+                if finished {
+                    draining = false
+                }
+            }
+        }
+        // Keep the cursor visible while scrolling the checklist.
+        if phase == .Checklist && names.len() > WROWS {
+            if cursor < scroll {
+                scroll = cursor
+            } else if cursor >= scroll + WROWS {
+                scroll = cursor - WROWS + 1
+            }
+        }
+    }
+    let sources: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < names.len() {
+        if checked[i] {
+            sources.push(("${names[i]}", "${paths[i]}"))
+        }
+        i = i + 1
+    }
+    WizardResult { sources, cancelled }
+}
+
+/// Drops the last Unicode scalar of `s` (backspace in the path input).
+fn pop_last_scalar(move s: str) -> str {
+    let n: u64 = s.len()
+    if n == 0 {
+        return s
+    }
+    // Walk back over UTF-8 continuation bytes to the previous scalar.
+    // Byte-level walk: a continuation byte is 10xxxxxx.
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let j: u64 = n - 1
+    while j > 0 && (v[j] & 0xc0) == 0x80 {
+        j = j - 1
+    }
+    "${s[0..j]}"
+}
+
+/// The checklist screen: bordered panel, fixed truecolor dots, amber
+/// selection bar, a scrolling window of rows and the key legend.
+fn wizard_checklist_frame(names: Vec<str>, paths: Vec<str>, checked: Vec<bool>, cursor: u64, scroll: u64, note: str) -> str needs { std.sys.Env } fails { DotError } {
+    let width: u64 = 74
+    let out: str = "\x1b[H\x1b[2J"
+    out = "${out}${col_bg()}"
+    // Every line ends \r\n: a bare \n would leave the cursor mid-row and the
+    // whole panel would land shifted on the next line.
+    out = "${out}${box_top(width)}\r\n"
+    out = "${out}${col_fg()}  dotmanager — first run${esc_reset()}\r\n"
+    out = "${out}${col_muted()}  select the sources to sync (space toggles, enter continues)${esc_reset()}\r\n"
+    out = "${out}${col_bg()}${esc_reset()}\r\n"
+    // Visible window of rows.
+    let shown: u64 = 0
+    let i: u64 = scroll
+    let total: u64 = names.len()
+    while shown < WROWS && i < total {
+        let row: str = checklist_row(names[i], display_path(paths[i])?, checked[i], i == cursor, width - 2)
+        out = "${out}${row}\r\n"
+        shown = shown + 1
+        i = i + 1
+    }
+    while shown < WROWS {
+        out = "${out}${box_row(width - 2)}\r\n"
+        shown = shown + 1
+    }
+    if note != "" {
+        out = "${out}${col_amber()}  ${note}${esc_reset()}\r\n"
+    }
+    out = "${out}${col_bg()}${esc_reset()}\r\n"
+    out = "${out}${col_muted()}  ↑↓/jk move · space toggle · enter add more · q quit${esc_reset()}\r\n"
+    out = "${out}${box_bottom(width)}${esc_reset()}\r\n"
+    out
+}
+
+/// The add-more screen: the typed path and its validation note.
+fn wizard_addmore_frame(input: str, note: str) -> str {
+    let width: u64 = 74
+    let out: str = "\x1b[H\x1b[2J"
+    out = "${out}${col_bg()}"
+    out = "${out}${box_top(width)}\r\n"
+    out = "${out}${col_fg()}  dotmanager — add more sources${esc_reset()}\r\n"
+    out = "${out}${col_muted()}  type a path relative to $$HOME or absolute${esc_reset()}\r\n"
+    out = "${out}${col_bg()}${esc_reset()}\r\n"
+    out = "${out}  ${col_amber()}>${esc_reset()} ${col_fg()}${input}${esc_reset()}\r\n"
+    if note != "" {
+        out = "${out}${col_red()}  ${note}${esc_reset()}\r\n"
+    }
+    out = "${out}${col_bg()}${esc_reset()}\r\n"
+    out = "${out}${col_muted()}  enter adds the path · enter on empty saves all and continues · esc back${esc_reset()}\r\n"
+    out = "${out}${box_bottom(width)}${esc_reset()}\r\n"
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The restore offer that follows a populated repo
+// ---------------------------------------------------------------------------
+
+/// Offers "restore all now" after the wizard saved a config and the repo turn
+/// out to have content — the one-flow rebuild of a fresh machine. TTY and
+/// numbered modes alike: a plain y/N line the user answers by typing.
+pub fn ask_restore_offer() -> bool needs { std.sys.Stdio } {
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+    match ask_line("the repo already has content — restore all sources now? [y/N]: ", mut reader) {
+        .Some(answer) => answer == "y" || answer == "Y" || answer == "yes",
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point for the selection phase
+// ---------------------------------------------------------------------------
+
+/// Runs the wizard in whichever mode the terminal allows. `initial` carries
+/// the saved config's sources (`--setup` pre-fills from it).
+pub fn run_wizard(detected: Vec<DetectedSource>, initial: Vec<(str, str)>) -> WizardResult needs { dotmanager.TtyProbe, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { DotError } {
+    if stdout_is_tty() {
+        return run_tui_wizard(detected, initial)?
+    }
+    run_numbered_wizard(detected, initial)?
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parse_toggles reads comma-separated numbers and reports bad ones" {
+    let (picks, bad) = parse_toggles("2,4", 5)
+    assert picks == [1, 3]
+    assert bad.len() == 0
+    let (picks2, bad2) = parse_toggles("7,x", 5)
+    assert picks2.len() == 0
+    assert bad2.len() == 2
+    // Empty keeps everything checked.
+    let (picks3, _) = parse_toggles("  ", 5)
+    assert picks3.len() == 0
+}
+
+test "pop_last_scalar drops one whole character" {
+    assert pop_last_scalar("abc") == "ab"
+    assert pop_last_scalar("") == ""
+    // The braille spinner frame is one scalar, three bytes.
+    assert pop_last_scalar("x⠋") == "x"
+}
+
+test "decode delivers a space and then an enter as separate events" {
+    // The buffer pattern the host loop uses: append, compact, decode one
+    // event per call until .None.
+    let stream: terminal.InputStream = terminal.input_stream()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    terminal.compact_input(mut stream, mut rx)
+    rx.push_bytes([32u8])
+    let ev1: terminal.Event = terminal.decode(mut stream, rx.view_of(), 1_000)
+    terminal.compact_input(mut stream, mut rx)
+    rx.push_bytes([13u8])
+    let ev2: terminal.Event = terminal.decode(mut stream, rx.view_of(), 2_000)
+    let space_code: u32 = match ev1 {
+        .Key { code, .. } => code,
+        _ => 0,
+    }
+    let enter_code: u32 = match ev2 {
+        .Key { code, .. } => code,
+        _ => 0,
+    }
+    assert space_code == 32
+    assert enter_code == 13
+}

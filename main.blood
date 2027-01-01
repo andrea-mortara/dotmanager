@@ -1,0 +1,767 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// dotmanager — two-way sync of dotfiles folders to a private repo
+//
+// Run without flags it prints the status table and stops; --sync pushes local
+// to the repo, --restore pulls the repo back over local (with backups),
+// --delete removes a source from the repo. Every run prints the status first.
+// The first run (no config) walks the wizard, saves ~/.config/dotmanager/
+// config.yml (mode 600) and, when the repo already has content, offers to
+// rebuild the machine in one flow.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+pub struct CliFlags {
+    pub status: bool,
+    pub sync: bool,
+    pub restore: bool,
+    pub delete: bool,
+    pub setup: bool,
+    pub dry_run: bool,
+    pub yes: bool,
+    pub quiet: bool,
+    pub non_interactive: bool,
+    /// --source name=path, repeatable; wins over the config.
+    pub sources: Vec<(str, str)>,
+    /// --origin url-or-path; wins over the config.
+    pub origin: str,
+}
+
+/// The help text; also shown after a usage error.
+pub const USAGE: str = "dotmanager — two-way dotfiles sync to a private repo\nUsage: dotmanager [--status|--sync|--restore|--delete] [options]\n\nActions (without one, dotmanager prints the status table and stops):\n  --status            show the status table only\n  --sync              push local folders to the repo\n  --restore           pull the repo back over the local folders (with backups)\n  --delete            remove sources from the repo (asks before each)\n  --setup             re-run the first-run wizard with the saved config\n\nOptions:\n  --dry-run           plan only; change nothing\n  --yes, -y           confirm every prompt (required for actions with --non-interactive)\n  --quiet, -q         no spinner animation\n  --non-interactive   never prompt (prompts become errors unless --yes)\n  --source NAME=PATH  add a source (repeatable; wins over the config)\n  --origin URL_OR_PATH push to this origin instead of creating one (a local\n                       bare repo works, which is how the tests run without GitHub)\n  -h, --help          this text\n  --version           version and exit\n"
+
+/// Splits one `name=path` argument; the path may itself contain `=`.
+fn split_source_arg(val: str) -> Option<(str, str)> {
+    match std.text.find_sub_in(val, 0, val.len(), "=") {
+        .None => .None,
+        .Some(eq) => {
+            let name: str = "${val[0..eq]}".trim()
+            let path: str = "${val[eq + 1..]}".trim()
+            if name == "" || path == "" {
+                .None
+            } else {
+                .Some((name, path))
+            }
+        },
+    }
+}
+
+/// Parses argv in one pass. `Err` carries a usage message (the sentinels
+/// "__help__" and "__version__" ask main to print them); repeated
+/// `--source name=path` entries accumulate, in both `--source=X` and
+/// `--source X` spellings.
+pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
+    let status: bool = false
+    let sync: bool = false
+    let restore: bool = false
+    let delete: bool = false
+    let setup: bool = false
+    let dry_run: bool = false
+    let yes: bool = false
+    let quiet: bool = false
+    let non_interactive: bool = false
+    let origin: str = ""
+    let sources: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--status" {
+            status = true
+        } else if a == "--sync" {
+            sync = true
+        } else if a == "--restore" {
+            restore = true
+        } else if a == "--delete" {
+            delete = true
+        } else if a == "--setup" {
+            setup = true
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--yes" || a == "-y" {
+            yes = true
+        } else if a == "--quiet" || a == "-q" {
+            quiet = true
+        } else if a == "--non-interactive" {
+            non_interactive = true
+        } else if a == "-h" || a == "--help" {
+            return .Err("__help__")
+        } else if a == "--version" {
+            return .Err("__version__")
+        } else if a == "--source" {
+            if i + 1 >= args.len() {
+                return .Err("--source needs name=path")
+            }
+            match split_source_arg(args[i + 1]) {
+                .Some(pair) => sources.push(pair),
+                .None => return .Err("--source needs name=path"),
+            }
+            i = i + 1
+        } else if a.starts_with("--source=") {
+            match split_source_arg("${a[9..]}") {
+                .Some(pair) => sources.push(pair),
+                .None => return .Err("--source needs name=path"),
+            }
+        } else if a == "--origin" {
+            if i + 1 >= args.len() {
+                return .Err("--origin needs a URL or path")
+            }
+            origin = "${args[i + 1]}"
+            i = i + 1
+        } else if a.starts_with("--origin=") {
+            origin = "${a[9..]}"
+        } else {
+            return .Err("unknown flag: ${a}")
+        }
+        i = i + 1
+    }
+    .Ok(CliFlags { status, sync, restore, delete, setup, dry_run, yes, quiet, non_interactive, sources, origin })
+}
+
+// ---------------------------------------------------------------------------
+// Output helper
+// ---------------------------------------------------------------------------
+
+/// Writes one line to stdout; a broken pipe becomes a DotError instead of an
+/// unhandled IoError deep inside the action functions.
+fn out(s: str) needs { std.sys.Stdio } fails { DotError } {
+    try { std.sys.Stdio.write_out(s)? } catch { _ => fail DotError.Io { msg: "cannot write to stdout" } }
+}
+
+// ---------------------------------------------------------------------------
+// Status table
+// ---------------------------------------------------------------------------
+
+/// One row of the status table: dot, name, local fingerprint, pushed
+/// fingerprint, state label.
+pub fn status_row(color: bool, name: str, local_fp: str, pushed_fp: str, st: SyncState) -> str {
+    let dot: str = match st {
+        .New => "${col_muted()}○",
+        .UpToDate => "${col_green()}●",
+        .LocalNewer => "${col_amber()}●",
+        .RemoteNewer => "${col_blue()}●",
+        .BothChanged => "${col_red()}●",
+    }
+    let name_cell: str = if color { "${col_fg()}${pad_right(name, 12)}${esc_reset()}" } else { pad_right(name, 12) }
+    let local_cell: str = if color { "${col_muted()}${pad_right(fp_short(local_fp), 9)}${esc_reset()}" } else { pad_right(fp_short(local_fp), 9) }
+    let pushed_cell: str = if color { "${col_muted()}${pad_right(fp_short(pushed_fp), 9)}${esc_reset()}" } else { pad_right(fp_short(pushed_fp), 9) }
+    "${dot}${esc_reset()} ${name_cell} ${local_cell} ${pushed_cell} ${sync_state_label(st)}"
+}
+
+/// The fingerprint of one source inside the repo working tree ("" when the
+/// repo has no folder for it yet).
+fn remote_fingerprint(repo: Repo, name: str, deny: [str], allow: [str]) -> str needs { std.sys.Fs } fails { DotError } {
+    let dir: str = "${repo.dir}/${name}"
+    let exists: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return ""
+    }
+    folder_fingerprint(dir, deny, allow)?
+}
+
+/// Prints the status table to stdout; also the only thing `--status` does.
+fn print_status(cfg: Config, repo: Repo, state: StateFile, color: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    out("dotmanager status — repo: ${repo.url}\n")?
+    out("${pad_right("source", 12)}${pad_right("local", 9)}${pad_right("pushed", 9)} state\n")?
+    for (name, path) in cfg.sources {
+        let local: str = expand_home(path)?
+        let local_fp: str = folder_fingerprint(local, DEFAULT_DENY, cfg.allows)?
+        let remote_fp: str = remote_fingerprint(repo, name, DEFAULT_DENY, cfg.allows)?
+        let prev: Option<SourceState> = state_of_name(state, name)
+        let pushed: str = match prev { .Some(p) => p.remote_fp, .None => "" }
+        let st: SyncState = sync_state_of(local_fp, remote_fp, prev)
+        out(status_row(color, name, local_fp, pushed, st))?
+        out("\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sync (push direction)
+// ---------------------------------------------------------------------------
+
+/// The deny list in force: the built-in defaults plus the config's extras.
+fn deny_list(cfg: Config) -> Vec<str> {
+    let out_list: Vec<str> = DEFAULT_DENY.to_vec()
+    for x in cfg.excludes {
+        out_list.push("${x}")
+    }
+    out_list
+}
+
+fn do_sync(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DotError } {
+    let deny: Vec<str> = deny_list(cfg)
+    let manifest: Vec<(str, ManifestEntry)> = []
+    let state_entries: Vec<(str, SourceState)> = []
+    let stamp: str = now_stamp()
+    let now_s: str = now_rfc3339()
+    let base_commit: str = head_commit(repo.dir, false)
+    for (name_v, path_v) in cfg.sources {
+        // Owned copies: the loop borrows cfg, and the collected entries below
+        // outlive each iteration.
+        let name: str = "${name_v}"
+        let path: str = "${path_v}"
+        let local: str = expand_home(path)?
+        let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            out("skip ${name}: ${local} does not exist\n")?
+            continue
+        }
+        if flags.dry_run {
+            let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
+            let fp: str = content_fingerprint(scan.files)
+            out("would push ${name}: ${scan.files.len()} files from ${local}${if scan.skipped.len() > 0 { " (${scan.skipped.len()} secret-like paths skipped)" } else { "" }}\n")?
+            state_entries.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
+            manifest.push((name, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${base_commit}" }))
+            continue
+        }
+        // Fingerprint before copying: identical trees need neither copy nor
+        // commit, which keeps repeated runs silent instead of churning commits.
+        let local_fp: str = folder_fingerprint(local, deny, cfg.allows)?
+        let repo_fp: str = remote_fingerprint(repo, name, deny, cfg.allows)?
+        if repo_fp != "" && repo_fp == local_fp {
+            state_entries.push(("${name}", SourceState { local_fp: "${local_fp}", remote_fp: "${local_fp}", synced_at: "${now_s}" }))
+            manifest.push((name, ManifestEntry { fingerprint: "${local_fp}", synced_at: "${now_s}", commit: "${base_commit}" }))
+            continue
+        }
+        let report: SyncReport = sync_into(local, "${repo.dir}/${name}", deny, cfg.allows)?
+        let line: str = "pushed ${name}: ${report.copied} files"
+        if report.removed > 0 {
+            line = "${line}, ${report.removed} removed from the repo"
+        }
+        out("${line}\n")?
+        for sk in report.skipped_paths {
+            out("  skipped (deny list): ${sk}\n")?
+        }
+        let fp: str = folder_fingerprint("${repo.dir}/${name}", deny, cfg.allows)?
+        state_entries.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
+        manifest.push((name, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${base_commit}" }))
+    }
+    if flags.dry_run {
+        out("dry run: nothing committed, nothing pushed\n")?
+        return
+    }
+    if manifest.len() == 0 {
+        out("nothing to sync\n")?
+        return
+    }
+    // The manifest changes only when its content does: synced_at alone must
+    // not create a commit every run.
+    // An absent or damaged manifest compares as "no manifest": the fresh one
+    // always wins and gets committed.
+    let existing: str = try { std.sys.Fs.read_text("${repo.dir}/manifest.json")? } catch { std.sys.IoError { .. } => "\x00no manifest", std.Malformed { .. } => "\x00no manifest" }
+    let old: Vec<(str, ManifestEntry)> = parse_manifest_json(existing)
+    if !manifest_same_content(old, manifest) {
+        write_manifest(repo, manifest)?
+    }
+    let outcome: PushOutcome = stage_commit_push(repo, "dotmanager sync ${stamp}", animate)?
+    if outcome.committed {
+        out("committed and pushed ${outcome.changed_files} files (${outcome.commit})\n")?
+    } else {
+        out("repo already up-to-date; nothing to commit\n")?
+    }
+    let _ = save_state(StateFile { entries: state_entries })?
+}
+
+// ---------------------------------------------------------------------------
+// Restore (pull direction)
+// ---------------------------------------------------------------------------
+
+/// The source folders present in the repo working tree.
+fn repo_sources(repo: Repo) -> Vec<str> needs { std.sys.Fs } fails { DotError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo.dir)? } catch { std.sys.IoError { .. } => fail DotError.Io { msg: "cannot list ${repo.dir}" } }
+    let out_list: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir && e.name != ".git" && e.name != "backups" {
+            out_list.push("${e.name}")
+        }
+    }
+    out_list.sort()
+    out_list
+}
+
+/// Confirms one destructive action: `--yes` confirms; otherwise the user must
+/// type the source name exactly. Non-interactive without `--yes` refuses.
+fn confirm_name(name: str, flags: CliFlags) -> bool needs { std.sys.Stdio } {
+    if flags.yes {
+        return true
+    }
+    if flags.non_interactive {
+        std.sys.Stdio.eprintln("refusing to act on ${name} without confirmation: rerun with --yes")
+        return false
+    }
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+    match ask_line("type '${name}' to confirm (empty skips): ", mut reader) {
+        .Some(answer) => answer == name,
+        .None => false,
+    }
+}
+
+/// The configured path of one source, if the config knows it.
+fn source_path_of(cfg: Config, name: str) -> Option<str> {
+    for (n, p) in cfg.sources {
+        if n == name {
+            return .Some("${p}")
+        }
+    }
+    .None
+}
+
+fn replace_or_push(entries: Vec<(str, SourceState)>, name: str, move s: SourceState) -> Vec<(str, SourceState)> {
+    let out_list: Vec<(str, SourceState)> = []
+    let found: bool = false
+    for (n, e) in entries {
+        if n == name {
+            out_list.push(("${n}", s.clone()))
+            found = true
+        } else {
+            out_list.push(("${n}", SourceState { local_fp: "${e.local_fp}", remote_fp: "${e.remote_fp}", synced_at: "${e.synced_at}" }))
+        }
+    }
+    if !found {
+        out_list.push(("${name}", s))
+    }
+    out_list
+}
+
+fn do_restore(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { DotError } {
+    let names: Vec<str> = repo_sources(repo)?
+    if names.len() == 0 {
+        out("the repo has no source folders yet\n")?
+        return
+    }
+    let keep: u64 = resolved_keep_backups(cfg)
+    let stamp: str = now_stamp()
+    let now_s: str = now_rfc3339()
+    let touched: Vec<(str, SourceState)> = []
+    for name in names {
+        let confirmed: bool = confirm_name(name, flags)
+        if !confirmed {
+            out("skipped ${name}\n")?
+            continue
+        }
+        if flags.dry_run {
+            out("would restore ${name} from the repo (the current folder becomes a backup)\n")?
+            continue
+        }
+        // The local destination comes from the config; a repo folder without
+        // a configured path is skipped rather than guessed at.
+        match source_path_of(cfg, name) {
+            .None => {
+                out("skip ${name}: no local path configured for it (add it with --setup)\n")?
+                continue
+            },
+            .Some(p) => {
+                let local: str = expand_home(p)?
+                // A missing folder needs no backup; an existing one moves aside.
+                let backup: Option<str> = move_to_backup(local, name, stamp)?
+                if backup.is_some() {
+                    out("backed up ${local} -> ${backup ?? ""}\n")?
+                }
+                let copied: u64 = restore_into("${repo.dir}/${name}", local)?
+                out("restored ${name}: ${copied} files\n")?
+                prune_backups(name, keep)?
+                let fp: str = folder_fingerprint("${repo.dir}/${name}", DEFAULT_DENY, [])?
+                touched.push(("${name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
+            },
+        }
+    }
+    if !flags.dry_run && touched.len() > 0 {
+        // Merge with whatever the state file already holds.
+        let old: StateFile = load_state()?
+        let entries: Vec<(str, SourceState)> = old.entries
+        for (n, s) in touched {
+            entries = replace_or_push(entries, n, s.clone())
+        }
+        let _ = save_state(StateFile { entries })?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Delete (repo side)
+// ---------------------------------------------------------------------------
+
+fn do_delete(move cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc } fails { DotError } {
+    let names: Vec<str> = repo_sources(repo)?
+    let doomed: Vec<str> = []
+    for name in names {
+        let confirmed: bool = confirm_name(name, flags)
+        if confirmed {
+            doomed.push("${name}")
+        } else {
+            out("keeping ${name}\n")?
+        }
+    }
+    if doomed.len() == 0 {
+        return
+    }
+    if flags.dry_run {
+        for name in doomed {
+            out("would delete ${name} from the repo and disable it in the config\n")?
+        }
+        return
+    }
+    // git rm every doomed source from the working tree and the index.
+    for name in doomed {
+        let rm: ToolResult = run_tool("git", ["rm", "-r", "-q", "${name}"], repo.dir, "removing ${name} from the repo", animate)
+        if !tool_ok(rm) {
+            let rm2: ToolResult = run_tool("git", ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "${name}"], repo.dir, "", animate)
+            if !tool_ok(rm2) {
+                fail DotError.Git { msg: "git rm failed: ${first_line(rm.stderr)}" }
+            }
+        }
+    }
+    // The manifest loses the deleted entries; the survivors stay.
+    let survivors: Vec<str> = []
+    for name in names {
+        if !doomed.contains(name) {
+            survivors.push("${name}")
+        }
+    }
+    let now_s: str = now_rfc3339()
+    let manifest: Vec<(str, ManifestEntry)> = []
+    for name in survivors {
+        let name_c: str = "${name}"
+        let fp: str = remote_fingerprint(repo, name, DEFAULT_DENY, [])?
+        manifest.push((name_c, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${head_commit(repo.dir, false)}" }))
+    }
+    write_manifest(repo, manifest)?
+    let outcome: PushOutcome = stage_commit_push(repo, "dotmanager delete ${doomed.len()} source(s)", animate)?
+    if outcome.committed {
+        out("deleted and pushed (${outcome.commit})\n")?
+    }
+    // The deleted sources leave the config and the state file behind too.
+    let kept_sources: Vec<(str, str)> = []
+    for (n, p) in cfg.sources {
+        if !doomed.contains(n) {
+            kept_sources.push(("${n}", "${p}"))
+        }
+    }
+    save_config(Config {
+        repo: cfg.repo,
+        auth_mode: cfg.auth_mode,
+        origin: cfg.origin,
+        user: cfg.user,
+        keep_backups: cfg.keep_backups,
+        token: cfg.token,
+        sources: kept_sources,
+        excludes: cfg.excludes,
+        allows: cfg.allows,
+    })?
+    let old: StateFile = load_state()?
+    let kept_state: Vec<(str, SourceState)> = []
+    for (n, s) in old.entries {
+        if !doomed.contains(n) {
+            kept_state.push(("${n}", SourceState { local_fp: "${s.local_fp}", remote_fp: "${s.remote_fp}", synced_at: "${s.synced_at}" }))
+        }
+    }
+    let _ = save_state(StateFile { entries: kept_state })?
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+/// Applies every --source flag in order (later ones win per name).
+fn apply_sources(cfg: Config, sources: Vec<(str, str)>) -> Config {
+    // An owned start: each flag application below replaces it wholesale.
+    let out: Config = cfg.clone()
+    for (n, p) in sources {
+        let next: Config = replace_source(out, n, p)
+        out = next
+    }
+    out
+}
+
+/// Sets one source in the config (replacing any previous path for the name).
+fn replace_source(cfg: Config, name: str, path: str) -> Config {
+    let sources: Vec<(str, str)> = []
+    let found: bool = false
+    for (n, p) in cfg.sources {
+        if n == name {
+            sources.push(("${name}", "${path}"))
+            found = true
+        } else {
+            sources.push(("${n}", "${p}"))
+        }
+    }
+    if !found {
+        sources.push(("${name}", "${path}"))
+    }
+    // Explicit field clones: the parameter is a read borrow, and the result
+    // must own every setting it carries over.
+    Config {
+        repo: cfg.repo.clone(),
+        auth_mode: cfg.auth_mode.clone(),
+        origin: cfg.origin.clone(),
+        user: cfg.user.clone(),
+        keep_backups: cfg.keep_backups,
+        token: cfg.token.clone(),
+        sources,
+        excludes: cfg.excludes.clone(),
+        allows: cfg.allows.clone(),
+    }
+}
+
+/// gh owns the repo only when no origin is configured and auth_mode is gh.
+fn gh_needed(cfg: Config) -> bool needs { std.sys.Env } fails { DotError } {
+    match resolved_origin(cfg)? {
+        .Some(_) => false,
+        .None => resolved_auth_mode(cfg) == "gh",
+    }
+}
+
+fn print_source_list(cfg: Config) needs { std.sys.Stdio, std.sys.Env } fails { DotError } {
+    out("sources:\n")?
+    for (n, p) in cfg.sources {
+        out("  ${n}  ${display_path(p)?}\n")?
+    }
+}
+
+/// Requirement 10: the wizard warns to review the qwen-code and second-brain
+/// selections before the first push — the two catalog entries most likely to
+/// hold credentials the deny list should double-check.
+fn warn_sensitive_selections(cfg: Config) needs { std.sys.Stdio } fails { DotError } {
+    for (n, _) in cfg.sources {
+        if n == "qwen-code" || n == "second-brain" {
+            out("warning: review the deny list for ${n} before the first push (it can hold tokens and keys)\n")?
+        }
+    }
+}
+
+fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, dotmanager.TtyProbe, dotmanager.AuthLibc } fails { DotError } {
+    let animate: bool = stdout_is_tty() && !flags.quiet && !flags.non_interactive
+    // The saved settings, if any; the flags win over the file.
+    let saved: Option<Config> = load_saved()?
+    // An owned copy: the fields below are moved into the with_origin build.
+    let base: Config = match saved {
+        .Some(c) => c.clone(),
+        .None => default_config(),
+    }
+    let with_origin: Config = if flags.origin != "" {
+        Config {
+            repo: base.repo,
+            auth_mode: base.auth_mode,
+            origin: .Some(expand_home(flags.origin)?),
+            user: base.user,
+            keep_backups: base.keep_backups,
+            token: base.token,
+            sources: base.sources,
+            excludes: base.excludes,
+            allows: base.allows,
+        }
+    } else {
+        base
+    }
+    let cfg: Config = apply_sources(with_origin, flags.sources)
+    // https auth before anything touches the network (requirement 5).
+    setup_https_auth(cfg)?
+    // First run (or --setup): the wizard collects the selection, then the
+    // config is saved and printed; a repo with content gets the restore offer.
+    // Explicit --source flags are a selection too: they skip the wizard even
+    // without --non-interactive (flag-driven runs must not hang on a prompt).
+    let needs_wizard: bool = match saved {
+        .None => !flags.non_interactive && flags.sources.len() == 0,
+        .Some(_) => flags.setup,
+    }
+    if needs_wizard {
+        let detected: Vec<DetectedSource> = detect_sources()?
+        let initial: Vec<(str, str)> = cfg.sources
+        let result: WizardResult = run_wizard(detected, initial)?
+        if result.cancelled {
+            std.sys.Stdio.eprintln("setup cancelled; nothing saved")
+            return 1
+        }
+        let done: Config = replace_all_sources(cfg, result.sources)
+        let path: str = save_config(done)?
+        out("saved ${path} (mode 600)\n")?
+        print_source_list(done)?
+        warn_sensitive_selections(done)?
+        // Repo bootstrap + the restore offer (requirement 2d).
+        ensure_git()?
+        if gh_needed(done)? {
+            ensure_gh()?
+        }
+        let repo: Repo = ensure_repo(done, animate)?
+        if repo_has_content(repo) {
+            out("the repo already has content\n")?
+            if ask_restore_offer() {
+                let offer_flags: CliFlags = CliFlags { status: false, sync: false, restore: false, delete: false, setup: false, dry_run: false, yes: true, quiet: flags.quiet, non_interactive: false, sources: [], origin: "" }
+                do_restore(done, repo, offer_flags, animate)?
+            }
+        }
+        return 0
+    }
+    if cfg.sources.len() == 0 {
+        fail DotError.NoConfig
+    }
+    // External CLIs first, with install hints.
+    ensure_git()?
+    if gh_needed(cfg)? {
+        ensure_gh()?
+    }
+    // Status on every run, before acting (requirement 7).
+    let repo: Repo = ensure_repo(cfg, animate)?
+    let state: StateFile = load_state()?
+    print_status(cfg, repo, state, stdout_is_tty())?
+    // Then the requested action.
+    if flags.sync {
+        do_sync(cfg, repo, flags, animate)?
+    }
+    if flags.restore {
+        do_restore(cfg, repo, flags, animate)?
+    }
+    if flags.delete {
+        do_delete(cfg, repo, flags, animate)?
+    }
+    0
+}
+
+/// Replaces the whole source list (the wizard's answer wins over the file).
+fn replace_all_sources(move cfg: Config, move sources: Vec<(str, str)>) -> Config {
+    // Explicit field clones: the parameter is a read borrow, and the result
+    // must own every setting it carries over.
+    Config {
+        repo: cfg.repo.clone(),
+        auth_mode: cfg.auth_mode.clone(),
+        origin: cfg.origin.clone(),
+        user: cfg.user.clone(),
+        keep_backups: cfg.keep_backups,
+        token: cfg.token.clone(),
+        sources,
+        excludes: cfg.excludes.clone(),
+        allows: cfg.allows.clone(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        TtyProbe,
+        AuthLibc,
+    } {
+        let args: Vec<str> = std.os.args()
+        let parsed: std.Result<CliFlags, str> = parse_flags(args)
+        let flags: CliFlags = match parsed {
+            .Ok(f) => f,
+            .Err("__help__") => {
+                let _: std.Result<(), DotError> = try { .Ok(out(USAGE)?) } catch { e => .Err(e) }
+                return 0
+            },
+            .Err("__version__") => {
+                let text: str = "dotmanager 0.1.0 (Blood)\n"
+                let _: std.Result<(), DotError> = try { .Ok(out(text)?) } catch { e => .Err(e) }
+                return 0
+            },
+            .Err(msg) => {
+                let text: str = "dotmanager: ${msg}\n\n${USAGE}"
+                let _: std.Result<(), DotError> = try { .Ok(out(text)?) } catch { e => .Err(e) }
+                return 1
+            },
+        }
+        let outcome: std.Result<u8, DotError> = try { .Ok(main_inner(flags)?) } catch { e => .Err(e) }
+        match outcome {
+            .Ok(code) => code,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("dotmanager: ${err_text(e)}")
+                1
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "parse_flags reads every flag and repeated sources" {
+    let args: Vec<str> = ["--sync", "--yes", "--source", "mangowm=~/.config/mango", "--source=kitty=~/kitty", "--origin", "/tmp/bare.git", "--dry-run", "--quiet", "--non-interactive"]
+    match parse_flags(args) {
+        .Ok(f) => {
+            assert f.sync
+            assert f.yes
+            assert f.dry_run
+            assert f.quiet
+            assert f.non_interactive
+            assert f.origin == "/tmp/bare.git"
+            assert f.sources.len() == 2
+            assert f.sources[0] == ("mangowm", "~/.config/mango")
+            assert f.sources[1] == ("kitty", "~/kitty")
+        },
+        .Err(e) => fail DotError.Config { msg: "parse failed: ${e}" },
+    }
+}
+
+test "parse_flags rejects unknown flags and malformed sources" {
+    match parse_flags(["--nope"]) {
+        .Err(msg) => assert msg.contains("unknown flag"),
+        .Ok(_) => fail DotError.Config { msg: "should have failed" },
+    }
+    match parse_flags(["--source=oops"]) {
+        .Err(msg) => assert msg.contains("name=path"),
+        .Ok(_) => fail DotError.Config { msg: "should have failed" },
+    }
+    match parse_flags(["--help"]) {
+        .Err(msg) => assert msg == "__help__",
+        .Ok(_) => fail DotError.Config { msg: "should have asked for help" },
+    }
+}
+
+test "status_row renders every verdict" {
+    let up: str = status_row(false, "mangowm", "aabbccdde", "aabbccdde", .UpToDate)
+    assert up.contains("mangowm")
+    assert up.contains("aabbccd")
+    assert up.contains("up-to-date")
+    let local: str = status_row(false, "kitty", "1111222233", "1111222244", .LocalNewer)
+    assert local.contains("local newer (push)")
+    let remote: str = status_row(false, "kitty", "1111222244", "1111222233", .RemoteNewer)
+    assert remote.contains("remote newer (pull)")
+    let both: str = status_row(false, "kitty", "9999888877", "6666555544", .BothChanged)
+    assert both.contains("both changed")
+    let new: str = status_row(false, "kitty", "9999888877", "", .New)
+    assert new.contains("new (push)")
+}
+
+test "replace_source keeps the other settings" {
+    let cfg: Config = Config {
+        repo: .Some("x"),
+        auth_mode: .None,
+        origin: .None,
+        user: .None,
+        keep_backups: .Some(3),
+        token: .None,
+        sources: [("a", "/a"), ("b", "/b")],
+        excludes: [],
+        allows: [],
+    }
+    let next: Config = replace_source(cfg, "a", "/a2")
+    assert next.repo == .Some("x")
+    assert next.keep_backups == .Some(3)
+    assert next.sources.len() == 2
+    assert next.sources[0] == ("a", "/a2")
+    assert next.sources[1] == ("b", "/b")
+}
+
+test "replace_or_push merges state entries" {
+    let base: Vec<(str, SourceState)> = [("a", SourceState { local_fp: "1", remote_fp: "1", synced_at: "t" })]
+    let merged: Vec<(str, SourceState)> = replace_or_push(base, "a", SourceState { local_fp: "2", remote_fp: "2", synced_at: "t2" })
+    assert merged.len() == 1
+    let got: Option<SourceState> = state_of_name(StateFile { entries: merged.clone() }, "a")
+    assert got.is_some()
+    let gs: SourceState = match got {
+        .Some(v) => v,
+        .None => SourceState { local_fp: "", remote_fp: "", synced_at: "" },
+    }
+    assert gs.local_fp == "2"
+    let pushed: Vec<(str, SourceState)> = replace_or_push(merged, "b", SourceState { local_fp: "3", remote_fp: "3", synced_at: "t3" })
+    assert pushed.len() == 2
+}

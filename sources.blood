@@ -1,0 +1,113 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// The default source catalog
+//
+// name -> candidate path(s), all relative to $HOME. A source is offered in
+// the wizard only when at least one of its candidate paths exists, so a
+// fresh machine shows what it actually has. Nothing here hardcodes the
+// owner's home: everything resolves under $HOME at run time.
+// ---------------------------------------------------------------------------
+
+pub struct DetectedSource {
+    /// The catalog name (the key used in the config's `source:` lines).
+    pub name: str,
+    /// The existing path it was detected at, expanded.
+    pub path: str,
+}
+
+/// The catalog in wizard order. `second-brain` tries two common vault
+/// locations; the first existing one wins.
+pub const DEFAULT_SOURCES: [(str, [str; 2]); 14] = [
+    ("mangowm", ["~/.config/mango", ""]),
+    ("noctalia", ["~/.config/noctalia", ""]),
+    ("neovim", ["~/.config/nvim", ""]),
+    ("zathura", ["~/.config/zathura", ""]),
+    ("btop", ["~/.config/btop", ""]),
+    ("cava", ["~/.config/cava", ""]),
+    ("qwen-code", ["~/.qwen", ""]),
+    ("fastfetch", ["~/.config/fastfetch", ""]),
+    ("kb-pywal", ["~/.config/kb-pywal", ""]),
+    ("keyb", ["~/.config/keyb", ""]),
+    ("kitty", ["~/.config/kitty", ""]),
+    ("pvetop", ["~/pvetop", ""]),
+    ("second-brain", ["~/second-brain", "~/vault"]),
+    ("yazi", ["~/.config/yazi", ""]),
+]
+
+/// The catalog entries that exist on this machine, expanded under $HOME.
+pub fn detect_sources() -> Vec<DetectedSource> needs { std.sys.Fs, std.sys.Env } fails { DotError } {
+    let out: Vec<DetectedSource> = []
+    for (name, candidates) in DEFAULT_SOURCES {
+        for cand in candidates {
+            if cand == "" {
+                continue
+            }
+            let expanded: str = expand_home(cand)?
+            let exists: bool = try { std.sys.Fs.exists(expanded)? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                out.push(DetectedSource { name: "${name}", path: expanded })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The name given to a source the wizard adds by typed path: the folder's
+/// basename, made unique against the names already in use.
+pub fn unique_name(path: str, taken: Vec<str>) -> str {
+    let base: str = basename(path)
+    if base == "" {
+        return "source"
+    }
+    let candidate: str = "${base}"
+    let suffix: u64 = 2
+    while contains_str(taken, candidate) {
+        candidate = "${base}-${suffix}"
+        suffix = suffix + 1
+    }
+    candidate
+}
+
+fn contains_str(v: Vec<str>, s: str) -> bool {
+    for x in v {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "detect_sources offers only the catalog entries that exist" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        let tmp: std.test.TempDir = std.test.TempDir.new()?
+        let home: str = tmp.keep()
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "${home}")])?
+        provide { std.sys.Env.Fixed(env_map) } {
+            // Two catalog folders exist, one does not.
+            std.sys.Fs.make_dir_all("${home}/.config/mango")?
+            std.sys.Fs.make_dir_all("${home}/.config/nvim")?
+            let found: Vec<DetectedSource> = detect_sources()?
+            assert found.len() == 2
+            assert found[0].name == "mangowm"
+            assert found[0].path == "${home}/.config/mango"
+            assert found[1].name == "neovim"
+            // pvetop's two candidates: ~/pvetop wins over nothing else here.
+        }
+    }
+}
+
+test "unique_name keeps added paths distinguishable" {
+    let taken: Vec<str> = ["mangowm", "neovim-2"]
+    // "mangowm" collides with taken: the -2 suffix is free, so it is used.
+    assert unique_name("~/.config/mangowm", taken) == "mangowm-2"
+    // "mangowm-2" does not collide (taken holds "mangowm" and "neovim-2").
+    assert unique_name("~/.config/mangowm-2", taken) == "mangowm-2"
+    assert unique_name("~/.config/fresh", taken) == "fresh"
+    assert unique_name("~/.config/", taken) == "source"
+}

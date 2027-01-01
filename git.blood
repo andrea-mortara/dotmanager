@@ -1,0 +1,430 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// External CLIs: git and gh, and nothing else
+//
+// Every repository operation goes through here. A tool that cannot start is
+// reported with exit code 127 (missing from PATH); the startup checks turn
+// that into MissingTool with an Arch install hint. A tool that exits nonzero
+// comes back as a ToolResult the caller judges — dotmanager never guesses at
+// what a failure means beyond the one case it must never repeat: a rejected
+// push is reported, never retried with force.
+//
+// run_tool itself never fails: the child process is linear, and every exit
+// path of its handling consumes it, so waiting errors and reaping errors come
+// back as codes instead of `fail` (which could leave the child unconsumed).
+// ---------------------------------------------------------------------------
+
+/// What one tool invocation produced. `code` is the exit code (127 when the
+/// program could not start, 126 when it could not be reaped).
+pub struct ToolResult {
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+pub fn tool_ok(r: ToolResult) -> bool {
+    r.code == 0
+}
+
+/// The first non-empty line of the given text, for error messages.
+pub fn first_line(s: str) -> str {
+    match std.text.find_sub_in(s, 0, s.len(), "\n") {
+        .Some(ix) => "${s[0..ix]}".trim(),
+        .None => s.trim(),
+    }
+}
+
+/// Writes bytes to stdout, swallowing write errors (a broken pipe or a closed
+/// terminal must not abort the tool run).
+fn quiet_write(bytes: Vec<u8>) needs { std.sys.Stdio } {
+    let out: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Stdio.write_out(bytes.view_of())?) } catch { e => .Err(e) }
+    let _ = out
+}
+
+/// Runs `program args...` in `cwd`, capturing both streams. With `animate`
+/// (a TTY, not --quiet) a braille spinner advances on the same line while the
+/// child runs; the animation is suppressed everywhere else, and the finished
+/// spinner line is always erased before returning.
+pub fn run_tool(program: str, args: Vec<str>, cwd: str, label: str, animate: bool) -> ToolResult needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command("${program}")
+    cmd.args = args.clone()
+    cmd.cwd = "${cwd}"
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false, detached: false }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err(e) }
+    match spawned {
+        // The program could not start: missing from PATH is the normal case.
+        .Err(_) => {
+            if animate {
+                let erase: Vec<u8> = std.bytes.of_str("\r\x1b[K")
+                quiet_write(erase)
+            }
+            ToolResult { code: 127, stdout: "", stderr: "${program}: command not found" }
+        },
+        .Ok(child) => {
+            let step: u64 = 0
+            let finished: bool = false
+            let wait_broke: bool = false
+            while !finished && !wait_broke {
+                let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(child.wait_within(80_000_000)?) } catch { e => .Err(e) }
+                match waited {
+                    .Err(_) => wait_broke = true,
+                    .Ok(opt) => match opt {
+                        .Some(_) => finished = true,
+                        .None => {
+                            if animate {
+                                let frame: Vec<u8> = std.bytes.of_str("\r${col_amber()}${spinner_glyph(step)}${esc_reset()} ${label}${esc_reset()}\x1b[K")
+                                quiet_write(frame)
+                            }
+                        },
+                    },
+                }
+                step = step + 1
+            }
+            if animate {
+                let erase: Vec<u8> = std.bytes.of_str("\r\x1b[K")
+                quiet_write(erase)
+            }
+            let closed: std.Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.IoChild.close(move child)?) } catch { e => .Err(e) }
+            match closed {
+                .Err(_) => ToolResult { code: 126, stdout: "", stderr: "${program}: could not be reaped" },
+                .Ok(out) => {
+                    let code: u8 = match out.status {
+                        .Code(c) => c,
+                        .Signal { number } => 128 + number.to_u64().to_u8(),
+                        .Unknown => 1,
+                    }
+                    ToolResult { code, stdout: out.stdout, stderr: out.stderr }
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup checks
+// ---------------------------------------------------------------------------
+
+/// git must be on PATH; the hint names the Arch package.
+pub fn ensure_git() -> str needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let r: ToolResult = run_tool("git", ["--version"], "", "git", false)
+    if !tool_ok(r) {
+        fail DotError.MissingTool { tool: "git" }
+    }
+    "${first_line(r.stdout)}"
+}
+
+/// gh must be on PATH and logged in, or the caller gets the `gh auth login`
+/// hint and stops.
+pub fn ensure_gh() -> str needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let r: ToolResult = run_tool("gh", ["--version"], "", "gh", false)
+    if r.code == 127 {
+        fail DotError.MissingTool { tool: "gh" }
+    }
+    let a: ToolResult = run_tool("gh", ["auth", "status"], "", "gh", false)
+    if !tool_ok(a) {
+        fail DotError.NotAuthenticated
+    }
+    "${first_line(r.stdout)}"
+}
+
+// ---------------------------------------------------------------------------
+// https authentication
+// ---------------------------------------------------------------------------
+
+/// setenv(3)/chmod(2) through libc: https auth needs both — setenv hands
+/// GIT_ASKPASS to every git child process, and chmod raises the askpass
+/// helper's mode (std.sys.Fs writes files as 0600 and cannot raise it).
+extern service AuthLibc {
+    fn setenv_var(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+    fn chmod_path(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+}
+
+/// Sets up https auth (requirement 5): resolves the token (DOTMANAGER_TOKEN
+/// wins over the config's `token` key), stores it in a mode-600 file in the
+/// data dir behind a mode-700 askpass helper, and points GIT_ASKPASS at it.
+/// The token never reaches a command line, a log or the repo: git reads it
+/// from the helper's stdout, which only git sees. Does nothing in gh mode.
+pub fn setup_https_auth(cfg: Config) needs { std.sys.Fs, std.sys.Env, AuthLibc } fails { DotError } {
+    if resolved_auth_mode(cfg) != "https" {
+        return
+    }
+    let env_token: Option<str> = std.sys.Env.var("DOTMANAGER_TOKEN")
+    let token: str = match env_token {
+        .Some(t) => if t != "" { "${t}" } else { "${cfg.token ?? ""}" },
+        .None => "${cfg.token ?? ""}",
+    }
+    if token == "" {
+        fail DotError.Config { msg: "auth_mode https needs a token: set DOTMANAGER_TOKEN or the token: key in the config" }
+    }
+    let dir: str = data_dir()?
+    let dir_exists: bool = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        // 0o700 = 448: private even before umask, like the config dir.
+        let made: bool = try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !made {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail DotError.Config { msg: "cannot create ${dir}" } }
+        }
+    }
+    let token_path: str = std.path.join_in(.Posix, dir, "https-token")
+    try { std.sys.Fs.write(token_path, std.bytes.of_str("${token}\n"))? } catch { _ => fail DotError.Config { msg: "cannot write ${token_path}" } }
+    let askpass_path: str = std.path.join_in(.Posix, dir, "askpass")
+    let script: str = "#!/bin/sh\n# dotmanager's git credential helper: answers git's https prompts with the stored token.\ncase $$1 in\n  Username*) echo x-access-token ;;\n  *) cat \"${token_path}\" ;;\nesac\n"
+    try { std.sys.Fs.write(askpass_path, std.bytes.of_str(script))? } catch { _ => fail DotError.Config { msg: "cannot write ${askpass_path}" } }
+    // The CStr copies live in the arena scope below; setenv copies them again
+    // into libc's environment block before that scope ends.
+    provide { std.mem.Arena } {
+        let ap: std.ffi.CStr = try { std.ffi.CStr.from_str(askpass_path)? } catch { std.Malformed { .. } => fail DotError.Config { msg: "askpass path contains a NUL" } }
+        let _ = AuthLibc.chmod_path(ap, 448)
+        let _ = AuthLibc.setenv_var(c"GIT_ASKPASS", ap, 1)
+        let _ = AuthLibc.setenv_var(c"GIT_TERMINAL_PROMPT", c"0", 1)
+    }
+    return
+}
+
+// ---------------------------------------------------------------------------
+// Repository bootstrap
+// ---------------------------------------------------------------------------
+
+pub struct Repo {
+    /// The working clone: ~/.local/share/dotmanager/repo.
+    pub dir: str,
+    /// The origin it was cloned from (URL or local path).
+    pub url: str,
+}
+
+/// Extracts the value of `"key":"value"` from a gh --json answer.
+pub fn json_string_field(text: str, key: str) -> Option<str> {
+    let needle: str = "\"${key}\":\""
+    match std.text.find_sub_in(text, 0, text.len(), needle) {
+        .None => .None,
+        .Some(ix) => {
+            let rest: u64 = ix + needle.len()
+            match std.text.find_sub_in(text, rest, text.len(), "\"") {
+                .None => .None,
+                .Some(end) => {
+                    if end > rest {
+                        .Some("${text[rest..end]}")
+                    } else {
+                        .None
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// True when the clone directory already holds a git repository.
+fn is_clone(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists("${dir}/.git")? } catch { std.sys.IoError { .. } => false }
+}
+
+/// The current HEAD hash, or "" in a repository without commits yet.
+pub fn head_commit(dir: str, animate: bool) -> str needs { std.sys.Process, std.sys.Stdio } {
+    // A repository without commits yet is not an error: "" says "no HEAD".
+    let r: ToolResult = run_tool("git", ["rev-parse", "HEAD"], dir, "", animate)
+    if !tool_ok(r) {
+        return ""
+    }
+    "${r.stdout.trim()}"
+}
+
+/// Brings the clone up to date: creates it on first run (gh mode may also
+/// create the remote repository), then fetches and fast-forwards. A diverged
+/// history fails with Diverged — dotmanager never rewrites or forces.
+pub fn ensure_repo(cfg: Config, animate: bool) -> Repo needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let dir: str = repo_dir()?
+    let url: Option<str> = resolved_origin(cfg)?
+    if is_clone(dir) {
+        let f: ToolResult = run_tool("git", ["fetch", "origin"], dir, "fetching origin", animate)
+        if !tool_ok(f) {
+            fail DotError.Git { msg: "git fetch failed: ${first_line(f.stderr)}" }
+        }
+        // Explicit FETCH_HEAD instead of `pull`: a fresh clone has no upstream
+        // configured yet, and --ff-only keeps the no-rewrite promise. An empty
+        // remote leaves no FETCH_HEAD to merge — nothing to update then.
+        let has_head: ToolResult = run_tool("git", ["rev-parse", "--verify", "-q", "FETCH_HEAD"], dir, "", animate)
+        if tool_ok(has_head) {
+            let p: ToolResult = run_tool("git", ["merge", "--ff-only", "FETCH_HEAD"], dir, "updating clone", animate)
+            if !tool_ok(p) {
+                fail DotError.Diverged
+            }
+        }
+        return Repo { dir, url: url ?? "" }
+    }
+    // No clone yet: create the remote when gh mode owns it, then clone.
+    let final_url: str = match url {
+        .Some(u) => u,
+        .None => {
+            if resolved_auth_mode(cfg) != "gh" {
+                fail DotError.Config { msg: "auth_mode https needs origin: or user: in the config" }
+            }
+            let name: str = resolved_repo(cfg)
+            let probe: ToolResult = run_tool("gh", ["repo", "view", "${name}", "--json", "name"], "", "checking repo", animate)
+            let exists: bool = tool_ok(probe)
+            if !exists {
+                let made: ToolResult = run_tool("gh", ["repo", "create", "${name}", "--private"], "", "creating ${name} (private)", animate)
+                if !tool_ok(made) {
+                    fail DotError.Git { msg: "gh repo create failed: ${first_line(made.stderr)}" }
+                }
+            }
+            let view: ToolResult = run_tool("gh", ["repo", "view", "${name}", "--json", "cloneUrl"], "", "reading clone URL", animate)
+            if !tool_ok(view) {
+                fail DotError.Git { msg: "gh repo view failed: ${first_line(view.stderr)}" }
+            }
+            match json_string_field(view.stdout, "cloneUrl") {
+                .Some(u) => u,
+                .None => fail DotError.Git { msg: "gh did not report a cloneUrl" },
+            }
+        },
+    }
+    let parent: str = try { std.path.parent(dir)? } catch { std.NotFound { .. } => fail DotError.Config { msg: "cannot resolve the parent of ${dir}" } }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        fail DotError.Git { msg: "cannot create ${parent}" }
+    }
+    let c: ToolResult = run_tool("git", ["clone", "${final_url}", "${dir}"], "", "cloning ${final_url}", animate)
+    if !tool_ok(c) {
+        fail DotError.Git { msg: "git clone failed: ${first_line(c.stderr)}" }
+    }
+    Repo { dir, url: final_url }
+}
+
+/// True when the clone holds at least one file (the "repo already has
+/// content" question the first-run wizard asks).
+pub fn repo_has_content(repo: Repo) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo.dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name != ".git" {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Commit and push
+// ---------------------------------------------------------------------------
+
+pub struct PushOutcome {
+    pub committed: bool,
+    pub changed_files: u64,
+    pub commit: str,
+}
+
+/// Stages everything, commits when there is something to commit, pushes, and
+/// reports what happened. A rejected push fails PushRejected and is never
+/// retried; the working tree keeps its staged state either way.
+pub fn stage_commit_push(repo: Repo, message: str, animate: bool) -> PushOutcome needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let add: ToolResult = run_tool("git", ["add", "-A"], repo.dir, "staging changes", animate)
+    if !tool_ok(add) {
+        fail DotError.Git { msg: "git add failed: ${first_line(add.stderr)}" }
+    }
+    let status: ToolResult = run_tool("git", ["status", "--porcelain"], repo.dir, "", animate)
+    if !tool_ok(status) {
+        fail DotError.Git { msg: "git status failed: ${first_line(status.stderr)}" }
+    }
+    if status.stdout.trim() == "" {
+        return PushOutcome { committed: false, changed_files: 0, commit: head_commit(repo.dir, false) }
+    }
+    let changed: u64 = status.stdout.lines().len()
+    let commit: ToolResult = run_tool("git", ["commit", "-m", "${message}"], repo.dir, "committing", animate)
+    if !tool_ok(commit) {
+        fail DotError.Git { msg: "git commit failed: ${first_line(commit.stderr)}" }
+    }
+    push_head(repo, animate)?
+    PushOutcome { committed: true, changed_files: changed, commit: head_commit(repo.dir, false) }
+}
+
+/// Pushes HEAD to origin, mapping a rejected push to PushRejected. Never
+/// force-pushes, whatever the remote says.
+pub fn push_head(repo: Repo, animate: bool) needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let p: ToolResult = run_tool("git", ["push", "origin", "HEAD"], repo.dir, "pushing", animate)
+    if tool_ok(p) {
+        return
+    }
+    let said: str = "${p.stderr}\n${p.stdout}"
+    if said.contains("rejected") || said.contains("fetch first") || said.contains("non-fast-forward") {
+        fail DotError.PushRejected
+    }
+    let said_line: str = first_line(if p.stderr.trim() != "" { p.stderr } else { p.stdout })
+    fail DotError.Git { msg: "git push failed: ${said_line}" }
+}
+
+// ---------------------------------------------------------------------------
+// Delete direction
+// ---------------------------------------------------------------------------
+
+/// Removes one source from the repository (`git rm -r`), updates the manifest
+/// without it, commits and pushes. The local folder is never touched.
+pub fn delete_source(repo: Repo, name: str, remaining: Vec<(str, ManifestEntry)>, message: str, animate: bool) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let rm: ToolResult = run_tool("git", ["rm", "-r", "-q", "${name}"], repo.dir, "removing ${name} from the repo", animate)
+    if !tool_ok(rm) {
+        // Not tracked (never pushed): drop the manifest entry only.
+        let rm2: ToolResult = run_tool("git", ["rm", "-r", "-q", "--cached", "--ignore-unmatch", "${name}"], repo.dir, "", animate)
+        if !tool_ok(rm2) {
+            fail DotError.Git { msg: "git rm failed: ${first_line(rm.stderr)}" }
+        }
+    }
+    write_manifest(repo, remaining)?
+    let out: PushOutcome = stage_commit_push(repo, message, animate)?
+    out.changed_files
+}
+
+/// Writes manifest.json into the repo working tree (the caller commits).
+pub fn write_manifest(repo: Repo, entries: Vec<(str, ManifestEntry)>) needs { std.sys.Fs } fails { DotError } {
+    let path: str = "${repo.dir}/manifest.json"
+    try { std.sys.Fs.write(path, std.bytes.of_str(manifest_json(entries)))? } catch { _ => fail DotError.Git { msg: "cannot write manifest.json" } }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps
+// ---------------------------------------------------------------------------
+
+fn pad2(v: u64) -> str {
+    if v < 10 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+/// Local wall clock as RFC 3339 (the manifest's synced_at).
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    std.time.format_rfc3339(ts)
+}
+
+/// Local wall clock as a sortable backup stamp: 20270101-153045.
+pub fn now_stamp() -> str needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    try {
+        let dt: std.time.DateTime = std.time.local(ts)?
+        "${dt.date.year.to_u64()}${pad2(dt.date.month.to_u64())}${pad2(dt.date.day.to_u64())}-${pad2(dt.time.hour.to_u64())}${pad2(dt.time.minute.to_u64())}${pad2(dt.time.second.to_u64())}"
+    } catch { std.sys.IoError { .. } => std.time.format_rfc3339(ts) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "json_string_field pulls values out of gh --json answers" {
+    // gh emits compact JSON: {"cloneUrl":"...","name":"..."}
+    let text: str = "{\"cloneUrl\":\"https://github.com/andrea-mortara/dotmanager-dotfiles.git\",\"name\":\"dotmanager-dotfiles\"}"
+    assert json_string_field(text, "cloneUrl") == .Some("https://github.com/andrea-mortara/dotmanager-dotfiles.git")
+    assert json_string_field(text, "name") == .Some("dotmanager-dotfiles")
+    assert json_string_field(text, "missing") == .None
+    assert json_string_field("{", "cloneUrl") == .None
+}
+
+test "first_line takes the first line and trims it" {
+    assert first_line("main.lua\nsecond line") == "main.lua"
+    assert first_line("  only one line  ") == "only one line"
+    assert first_line("") == ""
+}

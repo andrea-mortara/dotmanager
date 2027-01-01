@@ -1,0 +1,207 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// Visual language and terminal output helpers
+//
+// Fixed truecolor in pvetop's visual language: background #0f1216, foreground
+// #dee2e7, amber selection bar and status dots that never depend on the
+// terminal palette — themes like Noctalia, kitty with a wallpaper theme or
+// pywal remap the 16-colour palette, so every colour below is an explicit RGB
+// value a theme cannot touch.
+// ---------------------------------------------------------------------------
+
+/// isatty(3) through libc: std has no wrapper, and the wizard needs to know
+/// whether it may switch the terminal to raw mode and draw a full screen.
+extern service TtyProbe {
+    fn isatty_fd(fd: i32) -> i32 = "isatty"
+}
+
+/// True when both stdout and stdin are terminals. The TUI wizard needs both:
+/// it draws on stdout and reads keys from stdin. Anything else — pipes, files,
+/// CI — gets the numbered-prompt fallback instead.
+pub fn stdout_is_tty() -> bool needs { TtyProbe } {
+    TtyProbe.isatty_fd(1) == 1 && TtyProbe.isatty_fd(0) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Colour helpers (fixed truecolor)
+// ---------------------------------------------------------------------------
+
+pub fn esc_reset() -> str { "\x1b[0m" }
+
+pub fn fg_rgb(r: u64, g: u64, b: u64) -> str { "\x1b[38;2;${r};${g};${b}m" }
+
+pub fn bg_rgb(r: u64, g: u64, b: u64) -> str { "\x1b[48;2;${r};${g};${b}m" }
+
+/// Foreground #dee2e7.
+pub fn col_fg() -> str { fg_rgb(222, 226, 231) }
+
+/// Background #0f1216.
+pub fn col_bg() -> str { bg_rgb(15, 18, 22) }
+
+/// Muted grey for secondary text and hints.
+pub fn col_muted() -> str { fg_rgb(137, 143, 153) }
+
+/// The amber selection bar and the "local newer" status dot.
+pub fn col_amber() -> str { fg_rgb(233, 164, 32) }
+
+/// Selection background: dark text on amber, as pvetop highlights its rows.
+pub fn col_sel_bg() -> str { bg_rgb(233, 164, 32) }
+
+pub fn col_sel_fg() -> str { fg_rgb(26, 20, 12) }
+
+/// Status dots: green up-to-date, blue remote newer, red both changed.
+pub fn col_green() -> str { fg_rgb(88, 214, 110) }
+
+pub fn col_red() -> str { fg_rgb(235, 84, 84) }
+
+pub fn col_blue() -> str { fg_rgb(97, 175, 239) }
+
+// ---------------------------------------------------------------------------
+// Text geometry
+// ---------------------------------------------------------------------------
+
+/// Display width in terminal cells: one per Unicode scalar (wide characters
+/// count once, which is enough for the checklist's paths and names).
+pub fn disp_width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let _: u32 = c
+        n = n + 1
+    }
+    n
+}
+
+/// Right-pads to `width` cells with spaces.
+pub fn pad_right(s: str, width: u64) -> str {
+    let w: u64 = disp_width(s)
+    if w >= width {
+        s
+    } else {
+        "${s}${std.text.repeat(" ", width - w)}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spinner
+// ---------------------------------------------------------------------------
+
+/// Braille frames for the working spinner shown while git and the file copy
+/// run; suppressed together with all animation under --quiet/--non-interactive.
+pub const SPINNER_FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+pub fn spinner_glyph(step: u64) -> str {
+    let f: view str = SPINNER_FRAMES[step % SPINNER_FRAMES.len()]
+    "${f}"
+}
+
+// ---------------------------------------------------------------------------
+// Box drawing (bordered overlays, pvetop help-screen style)
+// ---------------------------------------------------------------------------
+
+pub fn box_top(width: u64) -> str { "┌${std.text.repeat("─", width)}┐" }
+
+pub fn box_bottom(width: u64) -> str { "└${std.text.repeat("─", width)}┘" }
+
+pub fn box_row(width: u64) -> str { "│${std.text.repeat(" ", width)}│" }
+
+/// The checklist row for one source: box bars, a fixed truecolor state dot,
+/// the name, its path, and the [x]/[ ] marker — all padded to `width`.
+///
+/// The selected row is drawn dark-on-amber across its whole width; every
+/// segment carries the row background itself because a reset sequence would
+/// otherwise wipe it. Padding counts visible cells only: the SGR sequences
+/// below would otherwise each count as a dozen cells.
+pub fn checklist_row(name: str, path: str, on: bool, selected: bool, width: u64) -> str {
+    let dot: str = if on { "●" } else { "○" }
+    let dot_col: str = if on { col_green() } else { col_muted() }
+    let mark: str = if on { "[x]" } else { "[ ]" }
+    let path_col: str = if selected { col_sel_fg() } else { col_muted() }
+    let text_col: str = if selected { col_sel_fg() } else { col_fg() }
+    // Background + foreground for the parts between coloured bits.
+    let back: str = if selected { "${col_sel_bg()}${col_sel_fg()}" } else { "${col_bg()}${col_fg()}" }
+    // " dot name path mark " — five spaces, the dot and the [x]/[ ] marker:
+    // nine fixed cells plus the name and the path.
+    let vis: u64 = disp_width(name) + disp_width(path) + 9
+    let pad: u64 = if vis > width { 0 } else { width - vis }
+    "│${back} ${back}${dot_col}${dot}${back} ${text_col}${name}${back} ${path_col}${path}${back} ${mark} ${back}${std.text.repeat(" ", pad)}│${esc_reset()}"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Drops every CSI escape sequence, leaving the visible text; test helper for
+/// measuring rows whose padding must ignore the SGR codes around them.
+/// Walks by decoded character so multi-byte text never splits a scalar.
+priv fn strip_sgr(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if d.len == 1 && s[i..i + 1] == "\x1b" {
+            // ESC: either a CSI sequence (skip to its final 'm') or a lone ESC.
+            if i + 1 < s.len && s[i + 1..i + 2] == "[" {
+                let j: u64 = i + 2
+                while j < s.len {
+                    let dj: std.text.Decoded = std.text.decode_char(s, j)
+                    if s[j..j + dj.len] == "m" {
+                        j = j + dj.len
+                        break
+                    }
+                    j = j + dj.len
+                }
+                i = j
+            } else {
+                i = i + 1
+            }
+        } else {
+            out = "${out}${s[i..i + d.len]}"
+            i = i + d.len
+        }
+    }
+    out
+}
+
+test "strip_sgr removes escape sequences and keeps the text" {
+    assert strip_sgr("${col_fg()}abc${esc_reset()}") == "abc"
+    assert strip_sgr("plain") == "plain"
+}
+
+test "disp_width counts one cell per scalar" {
+    assert disp_width("hello") == 5
+    assert disp_width("") == 0
+    // One braille spinner frame is one cell even though it is multi-byte.
+    assert disp_width("⠋") == 1
+    assert disp_width("mangowm ~/.config/mango") == 23
+}
+
+test "pad_right pads to the requested cell count" {
+    assert pad_right("abc", 6) == "abc   "
+    assert pad_right("abcdef", 3) == "abcdef"
+    assert disp_width(pad_right("⠋", 4)) == 4
+}
+
+test "spinner cycles through the braille frames" {
+    assert spinner_glyph(0) == "⠋"
+    assert spinner_glyph(9) == "⠏"
+    assert spinner_glyph(10) == "⠋"
+    assert spinner_glyph(23) == "⠸"
+}
+
+test "checklist rows keep the box bars aligned" {
+    let a: str = checklist_row("mangowm", "~/.config/mango", true, true, 60)
+    let b: str = checklist_row("noctalia", "~/.config/noctalia", false, false, 60)
+    // Bars at both ends; the visible content pads to exactly 60 cells.
+    // Both bars are the same 3-byte UTF-8 character, so slice past them.
+    let vis_a: str = strip_sgr(a)
+    let vis_b: str = strip_sgr(b)
+    assert vis_a[0..3] == "│"
+    assert vis_a[vis_a.len - 3..vis_a.len] == "│"
+    assert disp_width(vis_a[3..vis_a.len - 3]) == 60
+    assert disp_width(vis_b[3..vis_b.len - 3]) == 60
+    assert vis_a.contains("mangowm")
+    assert vis_b.contains("noctalia")
+    assert vis_a.contains("[x]")
+    assert vis_b.contains("[ ]")
+}

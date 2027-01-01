@@ -1,0 +1,9 @@
+Package {
+    name: "dotmanager"
+    version: "0.1.0"
+    entry: "dotmanager.main"
+    ffi: Ffi { symbols: ["isatty", "setenv", "chmod"] }
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+}

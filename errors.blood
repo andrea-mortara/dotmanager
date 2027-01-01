@@ -1,0 +1,54 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// Failure model
+//
+// Every stage fails with one of these variants; `main` prints `err_text` and
+// exits 1. Nothing here carries a secret: the https token never reaches a
+// variant, and git failures report only what git said on stdout/stderr.
+// ---------------------------------------------------------------------------
+
+pub enum DotError {
+    /// $HOME could not be resolved.
+    NoHome
+    /// No config file and no way to run the wizard (non-interactive without sources).
+    NoConfig
+    /// An external CLI the tool depends on is missing; the text carries the install hint.
+    MissingTool { tool: str }
+    /// `gh auth login` has not been run (or its token expired).
+    NotAuthenticated
+    /// A git/gh command failed; the text is what the command said.
+    Git { msg: str }
+    /// The push was rejected or the histories diverged. Never retried with force.
+    PushRejected
+    /// The remote moved while dotmanager worked; reconcile instead of overwriting.
+    Diverged
+    /// Copying files failed; aborted before any commit, so repo and local stay intact.
+    CopyFailed { msg: str }
+    /// Restoring failed after the backup move; the backup path is in the text.
+    RestoreFailed { msg: str }
+    /// The user cancelled a prompt.
+    Cancelled
+    /// stdout/stderr could not be written.
+    Io { msg: str }
+    /// A config or flag value was not usable.
+    Config { msg: str }
+}
+
+/// One line describing the failure for the error printer.
+pub fn err_text(e: DotError) -> str {
+    match e {
+        .NoHome => "cannot resolve $$HOME; set it and try again",
+        .NoConfig => "no config found: run `dotmanager --setup` or pass --source name=path with --non-interactive",
+        .MissingTool { tool } => "${tool} is not installed or not on PATH: on Arch install it with `sudo pacman -S ${tool}`",
+        .NotAuthenticated => "gh is not authenticated: run `gh auth login` (or switch auth_mode to https and set a token)",
+        .Git { msg } => "git failed: ${msg}",
+        .PushRejected => "push rejected: the remote has commits this machine does not have; dotmanager never force-pushes — pull the remote changes first (dotmanager --restore) or reconcile the repos by hand",
+        .Diverged => "the clone diverged from the remote and could not be fast-forwarded; dotmanager will not rewrite history — reconcile the repos by hand",
+        .CopyFailed { msg } => "copy failed, nothing committed: ${msg}",
+        .RestoreFailed { msg } => "restore failed: ${msg}",
+        .Cancelled => "cancelled",
+        .Io { msg } => "output failed: ${msg}",
+        .Config { msg } => "configuration: ${msg}",
+    }
+}
