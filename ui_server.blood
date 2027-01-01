@@ -985,21 +985,30 @@ fn lan_ip() -> str needs { std.sys.Process, std.sys.Stdio } {
 /// Binds the server on every interface and serves until the process ends:
 /// the configured port when free, an ephemeral one otherwise. The URL is
 /// always printed — the LAN one when discoverable — so the run stays usable
-/// even when no browser ever opens.
-pub fn serve_ui(cfg: Config) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.App } fails { DotError } {
+/// even when no browser ever opens. `open_browser` additionally hands the
+/// URL to the desktop opener, best effort.
+pub fn serve_ui(cfg: Config, open_browser: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.App } fails { DotError } {
     let (port64, warn): (u64, Option<str>) = resolved_ui_port(cfg)
     match warn {
         .Some(w) => std.sys.Stdio.eprintln("dotmanager ui: ${w}"),
         .None => (),
     }
     let desired: u16 = port64.to_u16()
-    serve_ui_inner(desired)?
+    serve_ui_inner(desired, open_browser)?
+}
+
+/// Hands the URL to the desktop's browser opener, best effort: a missing or
+/// failing opener is not an error — the printed URL is the fallback link.
+fn try_open_browser(url: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let res: ToolResult = run_tool("xdg-open", ["${url}"], "", "", false)
+    return tool_ok(res)
 }
 
 /// The serving body: bind the listener on every interface (falling back to an
-/// ephemeral port), report the actual URL, then run the server until it stops.
-/// Every failure becomes a DotError; nothing here escapes as a raw socket error.
-fn serve_ui_inner(desired: u16) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.App } fails { DotError } {
+/// ephemeral port), report the actual URL, optionally open the browser on it,
+/// then run the server until it stops. Every failure becomes a DotError;
+/// nothing here escapes as a raw socket error.
+fn serve_ui_inner(desired: u16, open_browser: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.App } fails { DotError } {
     let bound: std.Result<std.os.Fd, std.sys.IoError> = try { .Ok(http.listen_on(http.ANY_ADDR, desired)?) } catch { e => .Err(e) }
     let fd: std.os.Fd = match bound {
         .Ok(f) => f,
@@ -1030,6 +1039,12 @@ fn serve_ui_inner(desired: u16) needs { std.sys.Stdio, std.sys.Clock, std.sys.Ne
             std.sys.Net.close_quiet(move fd)
             fail DotError.Io { msg: "cannot write to stdout" }
         },
+    }
+    // The fallback link is already on stdout; the browser is an extra on top.
+    // A listener already accepts connections while serve_on has not started,
+    // so opening the browser first is safe.
+    if open_browser && !try_open_browser(shown) {
+        std.sys.Stdio.eprintln("dotmanager ui: il browser non si è aperto — apri ${shown}")
     }
     // serve_on consumes the listener fd from here on.
     let outcome: std.Result<(), DotError> = try {

@@ -51,11 +51,12 @@ def make_home(prefix):
     return root, home, bare, alpha
 
 
-def start_server(home):
-    """Starts --ui-serve and returns (proc, url_line) once the URL appears."""
+def start_server(home, args=None):
+    """Starts the server (by default via --ui-serve) and returns
+    (proc, url_line) once the URL appears."""
     env = dict(os.environ)
     env["HOME"] = home
-    proc = subprocess.Popen([BIN, "--ui-serve"], env=env,
+    proc = subprocess.Popen([BIN] + (args or ["--ui-serve"]), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True)
     line = [""]
@@ -272,6 +273,13 @@ def main():
         else:
             checks["fallback server answers"] = False
             checks["fallback serves the state"] = False
+        # --- the `ui` subcommand: the user-facing entry point. Its output is
+        # a pipe here, so no browser is opened; it serves exactly like
+        # --ui-serve (which the rest of this suite drives). ---
+        proc3, url_line3 = start_server(home, ["ui"])
+        servers.append(proc3)
+        m3 = re.search(r"http://[^:/]+:(\d+)/", url_line3)
+        checks["ui subcommand serves"] = m3 is not None and int(m3.group(1)) != UI_PORT
     finally:
         for proc in servers:
             if proc.poll() is None:
