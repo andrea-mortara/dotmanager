@@ -38,6 +38,13 @@ flow. No daemon, no database: a folder, a git repo and a manifest.
 - **Time travel** (`dotmanager log SOURCE`): the repo's commits for a source, newest first by date;
   pick one and restore any single file from it — the current copy is backed up first.
 - **Completions** (`dotmanager completion bash|zsh`): tab-complete actions, flags and source names.
+- **Web UI** (`dotmanager ui`, also `--ui-serve`): a server-rendered dashboard on your LAN
+  (blood-web v4, no hand-written JavaScript): the three automatic facts, one row per source with
+  its state badge, the JSON API (`/api/state`, `/api/diff`), sync and pull behind a confirmation
+  page with a per-file preview, and both running as queued jobs with a **continuous progress bar**
+  (marching stripes, one source per self-refreshing page, live log tail). Sources are added and
+  removed from the browser too. Job URLs are capability tokens, cross-site form posts are refused,
+  and the listener binds every interface so a phone on the LAN can open the printed URL.
 - **Delete** removes a source from the repo (`git rm -r` + manifest update + commit + push), never
   touches the local folder.
 
@@ -93,8 +100,9 @@ up to date. Since the symlink follows the rebuilt binary, no reinstall is needed
 ## Usage
 
 ```
-dotmanager [update|pull|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]
+dotmanager [update|pull|ui|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]
 
+Actions (without one, dotmanager prints the status table and stops):
   --status            show the status table only
   --sync              push local folders to the repo
   --restore           pull the repo back over the local folders (with backups)
@@ -102,21 +110,24 @@ dotmanager [update|pull|log SOURCE|doctor|completion SHELL] [--status|--sync|--r
   --setup             re-run the first-run wizard with the saved config
   update              update this checkout from its public repo and rebuild
   pull                alias of --restore
+  ui                  open the web ui in a browser and keep serving from
+                      this terminal (the printed URL is the fallback link)
   log SOURCE          list the repo's commits for SOURCE, newest first, and
                       restore any file from any of them
   doctor              report the environment (git, gh, blood, config, repo)
   completion SHELL    print a bash or zsh completion script
+
+Options:
   --dry-run           plan only; change nothing
   --diff              per-file added/modified/removed preview
   --audit             deny-hidden paths and potential secrets, before pushing
-  --yes, -y           confirm every prompt
+  --yes, -y           confirm every prompt (required for actions with --non-interactive)
   --quiet, -q         no spinner animation
   --verbose, -v       list every denied path instead of a one-line summary
   --non-interactive   never prompt (prompts become errors unless --yes)
   --source NAME=PATH  add a source (repeatable; wins over the config)
-  --origin URL_OR_PATH push to this origin instead of creating one
-                      (a local bare repo works — that is how the tests run
-                      without GitHub)
+  --origin URL_OR_PATH push to this origin instead of creating one (a local
+                      bare repo works, which is how the tests run without GitHub)
   -h, --help          this text
   --version           version and exit
 ```
@@ -145,6 +156,8 @@ allow: "notes/token-notes.md"
 keep_backups: 5
 # https token; read from DOTMANAGER_TOKEN first
 token: ""
+# port for the web ui (an ephemeral one when taken; always printed at start)
+ui_port: 47831
 ```
 
 Default deny list (never synced): `.env`, `*.pem`, `*.key`, `*token*`, `*secret*`, `credentials*`,
@@ -195,6 +208,7 @@ python3 tools/https_smoke.py       # https auth chain test (local 401 server)
 python3 tools/features_smoke.py    # doctor/audit/diff/pull/log/completion test
 python3 tools/render_screenshots.py  # re-render docs/screenshots/*.png
 python3 tools/update_smoke.py        # `dotmanager update` self-test, no GitHub needed
+python3 tools/ui_smoke.py            # web ui server + job flow test, no browser needed
 ```
 
 The smoke tests drive the real binary against `git init --bare` origins in temporary HOMEs — your
