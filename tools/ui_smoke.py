@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -209,6 +210,45 @@ def main():
                                           headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
         pull_page = urllib.request.urlopen(req_pull, timeout=120).read().decode()
         checks["restore run completes"] = "completato" in pull_page
+
+        # --- the sources management page: list, add form, traversal guard,
+        # cross-site guard, remove ---
+        src_page = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/sources", timeout=20).read().decode()
+        checks["sources page lists alpha"] = "alpha" in src_page and 'action="/sources/add"' in src_page
+        beta_dir = os.path.join(home, ".config", "beta")
+        os.makedirs(beta_dir, exist_ok=True)
+        with open(os.path.join(beta_dir, "b.txt"), "w") as f:
+            f.write("beta\n")
+        add_req = urllib.request.Request(
+            f"http://127.0.0.1:{UI_PORT}/sources/add",
+            data=urllib.parse.urlencode({"name": "beta", "path": beta_dir}).encode(),
+            headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
+        added_page = urllib.request.urlopen(add_req, timeout=20).read().decode()
+        checks["add writes the config"] = "beta" in added_page
+        with open(os.path.join(home, ".config", "dotmanager", "config.yml")) as f:
+            cfg_after_add = f.read()
+        checks["add persists to config.yml"] = "beta=" in cfg_after_add
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{UI_PORT}/sources/add",
+            data=urllib.parse.urlencode({"name": "evil/name", "path": "/tmp"}).encode(),
+            headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
+        bad_page = urllib.request.urlopen(bad_req, timeout=20).read().decode()
+        checks["traversal name refused"] = "non può contenere" in bad_page
+        evil_req = urllib.request.Request(
+            f"http://127.0.0.1:{UI_PORT}/sources/add",
+            data=urllib.parse.urlencode({"name": "x", "path": "/tmp"}).encode(),
+            headers={"Origin": "http://evil.example"}, method="POST")
+        try:
+            urllib.request.urlopen(evil_req, timeout=10)
+            checks["cross-site add refused"] = False
+        except urllib.error.HTTPError as he:
+            checks["cross-site add refused"] = he.code == 403
+        rm_req = urllib.request.Request(
+            f"http://127.0.0.1:{UI_PORT}/sources/remove",
+            data=urllib.parse.urlencode({"name": "beta"}).encode(),
+            headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
+        removed_page = urllib.request.urlopen(rm_req, timeout=20).read().decode()
+        checks["remove drops the source"] = "beta" not in removed_page
 
         # --- LAN bind (owner's choice, 2027-01-01): the listener sits on
         # every interface (0.0.0.0), so other devices can open the URL. ---

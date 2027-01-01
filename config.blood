@@ -31,7 +31,8 @@ pub struct Config {
     pub user: Option<str>,
     /// How many restore backups to keep per source (default 5).
     pub keep_backups: Option<u64>,
-    /// Port the local web UI binds (127.0.0.1 only; default 47831).
+    /// Port the local web UI binds (every interface since the LAN bind of
+    /// 2027-01-01; default 47831).
     pub ui_port: Option<u64>,
     /// https token; only read in https mode, never printed, never committed.
     pub token: Option<str>,

@@ -23,6 +23,9 @@ priv const RT_SYNC_CONFIRM: u32 = 6
 priv const RT_PULL_CONFIRM: u32 = 7
 priv const RT_SYNC_RUN: u32 = 8
 priv const RT_PULL_RUN: u32 = 9
+priv const RT_SOURCES: u32 = 10
+priv const RT_SOURCES_ADD: u32 = 11
+priv const RT_SOURCES_REMOVE: u32 = 12
 
 /// One source row of the state payload: what the status table shows, as JSON.
 @derive(std.Json)
@@ -133,6 +136,9 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
         b.add(.Get, "/pull", RT_PULL_CONFIRM)?
         b.add(.Post, "/sync/run", RT_SYNC_RUN)?
         b.add(.Post, "/pull/run", RT_PULL_RUN)?
+        b.add(.Get, "/sources", RT_SOURCES)?
+        b.add(.Post, "/sources/add", RT_SOURCES_ADD)?
+        b.add(.Post, "/sources/remove", RT_SOURCES_REMOVE)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -149,6 +155,9 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             RT_PULL_CONFIRM => pull_confirm_handler(),
             RT_SYNC_RUN => sync_run_handler(req),
             RT_PULL_RUN => pull_run_handler(req),
+            RT_SOURCES => sources_handler(),
+            RT_SOURCES_ADD => sources_add_handler(req),
+            RT_SOURCES_REMOVE => sources_remove_handler(req),
             _ => http.Response.status(404),
         }
     }
@@ -205,6 +214,13 @@ a.action-link, button.action-btn { display: inline-block; background: rgb(233,16
 a.action-link:hover, button.action-btn:hover { opacity: 0.88; }
 a.action-link.ghost { background: transparent; color: #dee2e7; border: 1px solid #21262d; }
 form { margin: 1.25rem 0 0; }
+.sources td form { margin: 0; }
+.field { margin: 0.75rem 0; }
+.field label { display: block; color: #8b949e; font-size: 0.82rem; margin-bottom: 0.25rem; }
+.field input { width: 100%; max-width: 420px; background: #0d1117; border: 1px solid #21262d; border-radius: 8px; color: #dee2e7; padding: 0.55rem 0.7rem; font-size: 0.95rem; font-family: inherit; }
+.field input:focus { outline: 2px solid rgb(233,164,32); border-color: rgb(233,164,32); }
+button.danger-btn { background: transparent; color: rgb(248,81,73); border: 1px solid rgba(248,81,73,0.4); border-radius: 8px; padding: 0.3rem 0.7rem; font-weight: 600; font-size: 0.82rem; cursor: pointer; font-family: inherit; }
+button.danger-btn:hover { background: rgba(248,81,73,0.12); }
 .src-line { margin-top: 0.6rem; font-size: 0.92rem; }
 .src-name { font-weight: 600; }
 .confirm-list { margin: 0.75rem 0 0; padding-left: 1.25rem; }
@@ -322,6 +338,7 @@ fn home_response(st: UiState, api_url: str) -> http.Response {
                 v.div(class: "actions") { v =>
                     v.link("/sync", class: "action-link") { v => v.text("Sincronizza ora (push)") }
                     v.link("/pull", class: "action-link ghost") { v => v.text("Recupera dal remoto (pull)") }
+                    v.link("/sources", class: "action-link ghost") { v => v.text("Gestisci sorgenti") }
                 }
             }
             v.div(class: "card") { v =>
@@ -657,6 +674,249 @@ fn action_result_page(res: ToolResult, st: std.Result<UiState, DotError>, title:
             v.div(class: "foot") { v => v.text("dotmanager · blood-web v4") }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The sources routes (milestone M5): list, add and remove the config's
+// sources. Writes go through the same config the CLI reads and writes.
+// ---------------------------------------------------------------------------
+
+/// The form fields of a POST body, decoded into owned pairs; an undecodable
+/// body reads as "no fields".
+fn form_fields(req: http.Request) -> Vec<(str, str)> {
+    let raw_res: std.Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(req.body_bytes())?) } catch { e => .Err(e) }
+    match raw_res {
+        .Ok(raw) => http.Form.parse("${raw}"),
+        .Err(_) => [],
+    }
+}
+
+/// The name a form may carry: one path segment, no traversal. The name becomes
+/// a folder inside the repo, so it never carries separators or dots-runs.
+fn name_ok(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    if std.text.find_sub_in(name, 0, name.len(), "/") is .Some(_) {
+        return false
+    }
+    if std.text.find_sub_in(name, 0, name.len(), "\\") is .Some(_) {
+        return false
+    }
+    if std.text.find_sub_in(name, 0, name.len(), "..") is .Some(_) {
+        return false
+    }
+    return true
+}
+
+/// Drops one source from the config, keeping every other setting. The same
+/// explicit field rebuild `replace_source` uses: Config is not cloneable.
+fn remove_source(cfg: Config, name: str) -> Config {
+    let sources: Vec<(str, str)> = []
+    for (n, p) in cfg.sources {
+        if n != name {
+            sources.push(("${n}", "${p}"))
+        }
+    }
+    return Config {
+        repo: cfg.repo.clone(),
+        auth_mode: cfg.auth_mode.clone(),
+        origin: cfg.origin.clone(),
+        user: cfg.user.clone(),
+        keep_backups: cfg.keep_backups,
+        ui_port: cfg.ui_port,
+        token: cfg.token.clone(),
+        sources,
+        excludes: cfg.excludes.clone(),
+        allows: cfg.allows.clone(),
+    }
+}
+
+/// GET /sources: the management page — one row per configured source with its
+/// state badge and a remove button, plus the add form.
+fn sources_handler() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let built: std.Result<http.Response, DotError> = try { .Ok(sources_response()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => plain_error_page(err_text(e)),
+    }
+}
+
+fn sources_response() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    // The state rows carry name, path and the badge: one pass over the same
+    // machinery the dashboard uses. A source whose folder is missing simply
+    // shows an empty fingerprint instead of breaking the page.
+    let st: UiState = ui_state(cfg)?
+    return sources_page(st)
+}
+
+fn sources_page(st: UiState) -> http.Response {
+    return web.http.page(ui_head(), .Tap) { v =>
+        v.main(class: "shell") { v =>
+            v.header(class: "top") { v =>
+                v.span(class: "brand") { v => v.text("dotmanager") }
+                v.span(class: "sub") { v => v.text("web ui — sorgenti") }
+            }
+            v.div(class: "card") { v =>
+                v.h2 { v => v.text("Sorgenti configurate") }
+                if st.sources.len() == 0 {
+                    v.div(class: "muted") { v => v.text("Nessuna sorgente configurata: usá il form qui sotto.") }
+                } else {
+                    v.table(class: "sources") { v =>
+                        v.thead { v =>
+                            v.tr { v =>
+                                v.th { v => v.text("Nome") }
+                                v.th { v => v.text("Percorso") }
+                                v.th { v => v.text("Stato") }
+                                v.th { v => v.text("") }
+                            }
+                        }
+                        v.tbody { v =>
+                            for i in 0..st.sources.len() {
+                                let row = st.sources[i]
+                                let badge_cls = "badge ${state_badge(row.state)}"
+                                v.tr { v =>
+                                    v.td { v => v.text(row.name) }
+                                    v.td { v => v.text(row.path) }
+                                    v.td { v => v.span(class: badge_cls) { v => v.text(row.state) } }
+                                    v.td { v =>
+                                        v.el("form") { v =>
+                                            v.attr("method", "post")
+                                            v.attr("action", "/sources/remove")
+                                            v.el("input") { v =>
+                                                v.attr("type", "hidden")
+                                                v.attr("name", "name")
+                                                v.attr("value", row.name)
+                                            }
+                                            v.el("button") { v =>
+                                                v.attr("type", "submit")
+                                                v.attr("class", "danger-btn")
+                                                v.text("rimuovi")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.div(class: "muted") { v => v.text("Rimuovere una sorgente cessa di gestirla: le cartelle restano sul disco e nel repo.") }
+                }
+            }
+            v.div(class: "card") { v =>
+                v.h2 { v => v.text("Aggiungi una sorgente") }
+                v.el("form") { v =>
+                    v.attr("method", "post")
+                    v.attr("action", "/sources/add")
+                    v.div(class: "field") { v =>
+                        v.label { v => v.text("Nome") }
+                        v.el("input") { v =>
+                            v.attr("type", "text")
+                            v.attr("name", "name")
+                            v.attr("placeholder", "es. tmux")
+                        }
+                    }
+                    v.div(class: "field") { v =>
+                        v.label { v => v.text("Percorso") }
+                        v.el("input") { v =>
+                            v.attr("type", "text")
+                            v.attr("name", "path")
+                            v.attr("placeholder", "~/.config/tmux")
+                        }
+                    }
+                    v.el("button") { v =>
+                        v.attr("type", "submit")
+                        v.attr("class", "action-btn")
+                        v.text("Aggiungi")
+                    }
+                }
+                v.div(class: "muted") { v => v.text("Un nome già esistente aggiorna il percorso di quella sorgente.") }
+            }
+            v.div(class: "actions") { v =>
+                v.link("/", class: "action-link ghost") { v => v.text("Torna alla dashboard") }
+            }
+            v.div(class: "foot") { v => v.text("dotmanager · blood-web v4") }
+        }
+    }
+}
+
+/// The error card a failed add/remove falls back to, with the way back.
+fn form_error_page(msg: str) -> http.Response {
+    return web.http.page(ui_head(), .Tap) { v =>
+        v.main(class: "shell") { v =>
+            v.header(class: "top") { v =>
+                v.span(class: "brand") { v => v.text("dotmanager") }
+                v.span(class: "sub") { v => v.text("web ui — sorgenti") }
+            }
+            v.div(class: "card") { v =>
+                v.h1(class: "fail-title") { v => v.text("Operazione non possibile") }
+                v.div(class: "muted") { v => v.text(msg) }
+                v.div(class: "actions") { v =>
+                    v.link("/sources", class: "action-link") { v => v.text("Torna alle sorgenti") }
+                }
+            }
+            v.div(class: "foot") { v => v.text("dotmanager · blood-web v4") }
+        }
+    }
+}
+
+/// POST /sources/add: validate the form, write the config, go back to the list.
+fn sources_add_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !post_allowed(req) {
+        return http.Response.text(403, "rifuso: il form deve arrivare dalla stessa origine del server")
+    }
+    let pairs: Vec<(str, str)> = form_fields(req)
+    let name: str = match http.Form.get_cloned(pairs.view_of(), "name") { .Some(n) => "${n}".trim(), .None => "" }
+    let path: str = match http.Form.get_cloned(pairs.view_of(), "path") { .Some(p) => "${p}".trim(), .None => "" }
+    if name.len() == 0 || path.len() == 0 {
+        return form_error_page("nome e percorso sono entrambi obbligatori")
+    }
+    if !name_ok(name) {
+        return form_error_page("il nome non può contenere '/', '\\' né '..'")
+    }
+    let built: std.Result<http.Response, DotError> = try { .Ok(sources_add_response(name, path)?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => form_error_page(err_text(e)),
+    }
+}
+
+fn sources_add_response(name: str, path: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    save_config(replace_source(cfg, name, path))?
+    return http.Response.with_added_header(http.Response.status(303), "Location", "/sources")
+}
+
+/// POST /sources/remove: drop the named source from the config, go back.
+fn sources_remove_handler(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !post_allowed(req) {
+        return http.Response.text(403, "rifuso: il form deve arrivare dalla stessa origine del server")
+    }
+    let pairs: Vec<(str, str)> = form_fields(req)
+    let name: str = match http.Form.get_cloned(pairs.view_of(), "name") { .Some(n) => "${n}".trim(), .None => "" }
+    if name.len() == 0 {
+        return form_error_page("manca il nome della sorgente da rimuovere")
+    }
+    let built: std.Result<http.Response, DotError> = try { .Ok(sources_remove_response(name)?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => form_error_page(err_text(e)),
+    }
+}
+
+fn sources_remove_response(name: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    save_config(remove_source(cfg, name))?
+    return http.Response.with_added_header(http.Response.status(303), "Location", "/sources")
 }
 
 /// One state answer: build it, or turn the failure into a JSON error body.
