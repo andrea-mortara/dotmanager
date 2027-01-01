@@ -42,13 +42,21 @@ def make_home(prefix):
     os.makedirs(alpha)
     with open(os.path.join(alpha, "settings.txt"), "w") as f:
         f.write("alpha file\n")
+    # A second source: sync/pull jobs then have several steps, so the
+    # progress page is rendered too (the result page folds the final
+    # phase into the last step).
+    beta = os.path.join(home, ".config", "beta")
+    os.makedirs(beta)
+    with open(os.path.join(beta, "notes.txt"), "w") as f:
+        f.write("beta file\n")
     cfg_dir = os.path.join(home, ".config", "dotmanager")
     os.makedirs(cfg_dir)
     with open(os.path.join(cfg_dir, "config.yml"), "w") as f:
         f.write(f'origin: "{bare}"\n')
         f.write(f'source: "alpha={alpha}"\n')
+        f.write(f'source: "beta={beta}"\n')
         f.write(f"ui_port: {UI_PORT}\n")
-    return root, home, bare, alpha
+    return root, home, bare, alpha, beta
 
 
 def start_server(home, args=None):
@@ -128,7 +136,7 @@ def main():
     cleanup = []
     servers = []
     try:
-        root, home, bare, alpha = make_home("dm-ui-")
+        root, home, bare, alpha, beta = make_home("dm-ui-")
         cleanup.append(root)
 
         code, _ = run(home, ["--sync", "--yes"])
@@ -172,7 +180,7 @@ def main():
         checks["state has the local commit"] = len(state.get("local_commit", "")) >= 7
         checks["state has the remote commit"] = len(state.get("remote_commit", "")) >= 7
         rows = state.get("sources", [])
-        checks["state lists one row per source"] = len(rows) == 1
+        checks["state lists one row per source"] = len(rows) == 2
         row = rows[0] if rows else {}
         checks["row has the source fields"] = all(k in row for k in ("name", "path", "state", "local_fp", "pushed_fp"))
         checks["row is up-to-date after sync"] = row.get("state") == "up-to-date"
@@ -180,9 +188,11 @@ def main():
         # --- /api/diff and the state row after a local drift ---
         with open(os.path.join(alpha, "settings.txt"), "a") as f:
             f.write("drift line\n")
+        with open(os.path.join(beta, "notes.txt"), "a") as f:
+            f.write("drift line\n")
         diff = get_json(f"http://127.0.0.1:{UI_PORT}/api/diff")
         drows = diff.get("sources", [])
-        checks["diff lists the source"] = len(drows) == 1 and drows[0].get("name") == "alpha"
+        checks["diff lists both sources"] = len(drows) == 2 and drows[0].get("name") == "alpha" and drows[1].get("name") == "beta"
         checks["diff shows the modified file"] = bool(drows) and "settings.txt" in drows[0].get("modified", [])
         state2 = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
         row2 = state2.get("sources", [{}])[0]
@@ -241,19 +251,19 @@ def main():
         # cross-site guard, remove ---
         src_page = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/sources", timeout=20).read().decode()
         checks["sources page lists alpha"] = "alpha" in src_page and 'action="/sources/add"' in src_page
-        beta_dir = os.path.join(home, ".config", "beta")
-        os.makedirs(beta_dir, exist_ok=True)
-        with open(os.path.join(beta_dir, "b.txt"), "w") as f:
-            f.write("beta\n")
+        gamma_dir = os.path.join(home, ".config", "gamma")
+        os.makedirs(gamma_dir, exist_ok=True)
+        with open(os.path.join(gamma_dir, "g.txt"), "w") as f:
+            f.write("gamma\n")
         add_req = urllib.request.Request(
             f"http://127.0.0.1:{UI_PORT}/sources/add",
-            data=urllib.parse.urlencode({"name": "beta", "path": beta_dir}).encode(),
+            data=urllib.parse.urlencode({"name": "gamma", "path": gamma_dir}).encode(),
             headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
         added_page = urllib.request.urlopen(add_req, timeout=20).read().decode()
-        checks["add writes the config"] = "beta" in added_page
+        checks["add writes the config"] = "gamma" in added_page
         with open(os.path.join(home, ".config", "dotmanager", "config.yml")) as f:
             cfg_after_add = f.read()
-        checks["add persists to config.yml"] = "beta=" in cfg_after_add
+        checks["add persists to config.yml"] = "gamma=" in cfg_after_add
         bad_req = urllib.request.Request(
             f"http://127.0.0.1:{UI_PORT}/sources/add",
             data=urllib.parse.urlencode({"name": "evil/name", "path": "/tmp"}).encode(),
@@ -271,10 +281,10 @@ def main():
             checks["cross-site add refused"] = he.code == 403
         rm_req = urllib.request.Request(
             f"http://127.0.0.1:{UI_PORT}/sources/remove",
-            data=urllib.parse.urlencode({"name": "beta"}).encode(),
+            data=urllib.parse.urlencode({"name": "gamma"}).encode(),
             headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
         removed_page = urllib.request.urlopen(rm_req, timeout=20).read().decode()
-        checks["remove drops the source"] = "beta" not in removed_page
+        checks["remove drops the source"] = "gamma" not in removed_page and "beta" in removed_page
 
         # --- LAN bind (owner's choice, 2027-01-01): the listener sits on
         # every interface (0.0.0.0), so other devices can open the URL. ---

@@ -244,8 +244,12 @@ button.danger-btn:hover { background: rgba(248,81,73,0.12); }
 pre.log { background: #0d1117; border: 1px solid #21262d; border-radius: 8px; padding: 0.9rem 1rem; margin: 0.5rem 0 0; overflow-x: auto; max-height: 320px; overflow-y: auto; font-family: ui-monospace, "SFMono-Regular", monospace; font-size: 0.82rem; line-height: 1.5; white-space: pre-wrap; color: #dee2e7; }
 .ok-title { color: rgb(88,214,110); }
 .fail-title { color: rgb(248,81,73); }
-.bar { height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; margin: 1rem 0 0.75rem; }
-.bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgb(233,164,32), rgb(88,214,110)); transition: width 0.5s ease; }
+.bar { position: relative; height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; margin: 1rem 0 0.75rem; }
+.bar::after { content: ""; position: absolute; inset: 0; border-radius: 999px; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.22), transparent); animation: sweep 1.6s linear infinite; }
+.bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, rgb(233,164,32), rgb(88,214,110)); transition: width 0.9s linear; position: relative; overflow: hidden; }
+.bar-fill::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, rgba(255,255,255,0.16) 0 10px, transparent 10px 20px); animation: march 0.7s linear infinite; }
+@keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes march { from { background-position: 0 0; } to { background-position: 20px 0; } }
 .bar-f0 { width: 0%; }
 .bar-f1 { width: 10%; }
 .bar-f2 { width: 20%; }
@@ -935,6 +939,20 @@ fn job_step_page(mut job: UiJob) -> http.Response needs { std.sys.Fs, std.sys.En
                 job.err = "${err_text(e)}"
                 job.log.push("errore: ${err_text(e)}")
             },
+        }
+        // The final phase runs in the same request as the last step: a
+        // progress page saying "passo N+1 di N" would be a lie, and the
+        // browser should not linger on a job that is already finished.
+        if job.phase == "running" && job.done >= job.total {
+            let final_outcome: std.Result<(), DotError> = try { .Ok(job_step_run(mut job)?) } catch { e => .Err(e) }
+            match final_outcome {
+                .Ok(_) => (),
+                .Err(e) => {
+                    job.phase = "failed"
+                    job.err = "${err_text(e)}"
+                    job.log.push("errore: ${err_text(e)}")
+                },
+            }
         }
         let saved: std.Result<(), DotError> = try { .Ok(save_job(job)?) } catch { e => .Err(e) }
         match saved {
