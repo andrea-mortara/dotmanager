@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -65,7 +66,7 @@ def start_server(home):
             l = proc.stdout.readline()
             if not l:
                 break
-            if "http://127.0.0.1:" in l:
+            if "http://" in l:
                 line[0] = l
                 break
 
@@ -134,10 +135,12 @@ def main():
         # --- the server starts on the configured port and prints its URL ---
         proc, url_line = start_server(home)
         servers.append(proc)
-        checks["server prints the URL"] = f"http://127.0.0.1:{UI_PORT}/" in url_line
+        # The printed host is the LAN address when discoverable, loopback
+        # otherwise: the port is what matters here.
+        checks["server prints the URL"] = f":{UI_PORT}/" in url_line
         checks["server listens on the configured port"] = wait_port(UI_PORT)
 
-        # --- the skeleton page: external stylesheet (the CSP forbids inline
+        # --- the dashboard page: external stylesheet (the CSP forbids inline
         # style), tap runtime script, no hand-written <style> block ---
         page = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/", timeout=10).read().decode()
         checks["page links the stylesheet"] = '<link rel="stylesheet" href="/ui.css">' in page
@@ -153,6 +156,11 @@ def main():
         )
         checks["page has the sources table"] = "Sorgenti" in page and "<table" in page
         checks["page lists the source row"] = "alpha" in page and "up-to-date" in page
+
+        # --- the sync confirmation page while everything is aligned: no form
+        # to submit, just the way back ---
+        confirm0 = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/sync", timeout=20).read().decode()
+        checks["sync confirm says aligned"] = "allineate" in confirm0 and "/sync/run" not in confirm0
 
         # --- /api/state schema and fresh state right after the sync ---
         state = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
@@ -178,18 +186,43 @@ def main():
         row2 = state2.get("sources", [{}])[0]
         checks["state row tracks the drift"] = row2.get("state") == "local newer (push)"
 
-        # --- loopback only: the listener sits on 127.0.0.1, never on 0.0.0.0 ---
+        # --- the action routes: confirmation pages, the Origin guard and the
+        # real runs. The sync pushes the drift, the restore pulls it back. ---
+        confirm = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/sync", timeout=20).read().decode()
+        checks["sync confirm previews the drift"] = "alpha" in confirm and 'action="/sync/run"' in confirm
+        pull_confirm = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/pull", timeout=15).read().decode()
+        checks["pull confirm lists the folder"] = "alpha" in pull_confirm and 'action="/pull/run"' in pull_confirm
+        req_evil = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/sync/run", data=b"",
+                                         headers={"Origin": "http://evil.example"}, method="POST")
+        try:
+            urllib.request.urlopen(req_evil, timeout=10)
+            checks["cross-site post refused"] = False
+        except urllib.error.HTTPError as he:
+            checks["cross-site post refused"] = he.code == 403
+        req_sync = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/sync/run", data=b"",
+                                          headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
+        run_page = urllib.request.urlopen(req_sync, timeout=120).read().decode()
+        checks["sync run completes"] = "completato" in run_page
+        state_after = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
+        checks["state is up-to-date after the run"] = state_after.get("sources", [{}])[0].get("state") == "up-to-date"
+        req_pull = urllib.request.Request(f"http://127.0.0.1:{UI_PORT}/pull/run", data=b"",
+                                          headers={"Origin": f"http://127.0.0.1:{UI_PORT}"}, method="POST")
+        pull_page = urllib.request.urlopen(req_pull, timeout=120).read().decode()
+        checks["restore run completes"] = "completato" in pull_page
+
+        # --- LAN bind (owner's choice, 2027-01-01): the listener sits on
+        # every interface (0.0.0.0), so other devices can open the URL. ---
         addrs = listen_addresses(UI_PORT)
         if addrs is None:
-            checks["listener is loopback-only"] = True  # no /proc/net/tcp here: not checkable
+            checks["listener is on every interface"] = True  # no /proc/net/tcp here: not checkable
         else:
-            checks["listener is loopback-only"] = "0100007F" in addrs and "00000000" not in addrs
+            checks["listener is on every interface"] = "00000000" in addrs
         # --- an occupied configured port falls back to an ephemeral one: the
         # first server still holds the configured port, so the second instance
         # must fall back instead of failing. ---
         proc2, url_line2 = start_server(home)
         servers.append(proc2)
-        m = re.search(r"http://127\.0\.0\.1:(\d+)/", url_line2)
+        m = re.search(r"http://[^:/]+:(\d+)/", url_line2)
         fallback_port = int(m.group(1)) if m else 0
         checks["occupied port falls back"] = 0 < fallback_port != UI_PORT
         if fallback_port:
