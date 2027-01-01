@@ -89,6 +89,10 @@ def make_home(prefix, with_sources=True):
     # A secret that must never travel: the deny list has to catch it.
     with open(os.path.join(alpha, ".env"), "w") as f:
         f.write("SECRET=do-not-sync\n")
+    # Symlinks: a link to a directory and a broken link must be skipped,
+    # never fail the scan (the owner's ~/.qwen holds both).
+    os.symlink("../beta", os.path.join(alpha, "linkdir"))
+    os.symlink("nowhere", os.path.join(alpha, "broken-link"))
     if not with_sources:
         pass
     return root, home, bare, alpha, beta
@@ -123,6 +127,7 @@ def main():
     checks["repo has beta/kitty.conf"] = "beta/kitty.conf" in tree
     checks["repo has manifest.json"] = "manifest.json" in tree
     checks[".env never reached the repo"] = not any(p.endswith(".env") for p in tree)
+    checks["symlinks stay out of the repo"] = not any("linkdir" in p or "broken-link" in p for p in tree)
     checks["output lists the skipped path"] = "skipped (deny list): .env" in text
     manifest_path = os.path.join(home, DATA, "repo", "manifest.json")
     ok_manifest = False

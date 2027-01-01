@@ -253,7 +253,11 @@ pub fn ensure_repo(cfg: Config, animate: bool) -> Repo needs { std.sys.Fs, std.s
                 fail DotError.Diverged
             }
         }
-        return Repo { dir, url: url ?? "" }
+        // The status header shows where the clone pushes: in gh mode the
+        // config holds no origin, so read it back from the clone itself.
+        let ro: ToolResult = run_tool("git", ["remote", "get-url", "origin"], dir, "", animate)
+        let shown: str = if tool_ok(ro) { "${ro.stdout.trim()}" } else { url ?? "" }
+        return Repo { dir, url: shown }
     }
     // No clone yet: create the remote when gh mode owns it, then clone.
     let final_url: str = match url {
@@ -271,13 +275,15 @@ pub fn ensure_repo(cfg: Config, animate: bool) -> Repo needs { std.sys.Fs, std.s
                     fail DotError.Git { msg: "gh repo create failed: ${first_line(made.stderr)}" }
                 }
             }
-            let view: ToolResult = run_tool("gh", ["repo", "view", "${name}", "--json", "cloneUrl"], "", "reading clone URL", animate)
+            // gh has no cloneUrl field in repo view; the web url plus ".git"
+            // is the clone URL (verified against gh 2.108).
+            let view: ToolResult = run_tool("gh", ["repo", "view", "${name}", "--json", "url"], "", "reading clone URL", animate)
             if !tool_ok(view) {
                 fail DotError.Git { msg: "gh repo view failed: ${first_line(view.stderr)}" }
             }
-            match json_string_field(view.stdout, "cloneUrl") {
-                .Some(u) => u,
-                .None => fail DotError.Git { msg: "gh did not report a cloneUrl" },
+            match json_string_field(view.stdout, "url") {
+                .Some(u) => "${u}.git",
+                .None => fail DotError.Git { msg: "gh did not report a url" },
             }
         },
     }

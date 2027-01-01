@@ -74,7 +74,7 @@ auth_mode: "gh"
 # push destination when you do not want gh to own it
 origin: "https://github.com/you/dotmanager-dotfiles.git"
 user: "you"              # used to build the origin URL in https mode
-# enabled sources, repeated, name=path (~ expands)
+# enabled sources, repeated, name=path; ~ and relative paths expand to $HOME
 source: "kitty=~/.config/kitty"
 source: "neovim=~/.config/nvim"
 # extra deny patterns on top of the built-in list
@@ -106,6 +106,10 @@ kb-pywal, keyb, kitty, pvetop, second-brain, yazi — only existing folders are 
 - A rejected push is reported, never retried with force; diverged histories are reported, never
   rewritten.
 - Copy or restore failures abort before any commit, so repo and local stay intact.
+- Symlinks inside a source folder never travel as links: a link to a regular
+  file is followed (its content syncs as an ordinary file), links to
+  directories and broken links are skipped — they carry no content of their
+  own and the walk never enters links.
 - Restore always backs up first (`~/.local/share/dotmanager/backups/<name>-<timestamp>/`), keeping
   `keep_backups` newest.
 - No writes outside `$HOME` and `~/.local/share/dotmanager`.

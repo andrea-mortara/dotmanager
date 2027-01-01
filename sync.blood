@@ -155,6 +155,10 @@ fn rel_of(root: str, path: str) -> str {
 
 /// Walks `root`, hashes every allowed file. A file that cannot be read fails
 /// the whole scan: a broken sync must not silently become a partial one.
+/// Symbolic links are the exception: a link to a directory or a broken link
+/// carries no content of its own (and the walk never enters links), so it is
+/// skipped instead of failing. Links to regular files are followed and their
+/// content synced as ordinary files.
 pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.sys.Fs } fails { DotError } {
     let entries: Vec<std.fs_ops.WalkEntry> = try { std.fs_ops.walk_dir(root)? } catch { std.sys.IoError { .. } => [] }
     let files: Vec<TreeFile> = []
@@ -167,8 +171,19 @@ pub fn scan_tree(root: str, deny: [str], allow: [str]) -> TreeScan needs { std.s
             if path_denied(rel, deny, allow) {
                 skipped.push(rel)
             } else {
-                let bytes: Vec<u8> = try { std.sys.Fs.read(e.path)? } catch { _ => fail DotError.CopyFailed { msg: "cannot read ${e.path}" } }
-                files.push(TreeFile { rel, hash: sha256_hex(bytes.view_of()) })
+                let read_outcome: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(e.path)?) } catch { err => .Err(err) }
+                match read_outcome {
+                    .Ok(bytes) => {
+                        files.push(TreeFile { rel, hash: sha256_hex(bytes.view_of()) })
+                    },
+                    .Err(err) => match err.kind {
+                        // A link to a directory (the walk never enters links,
+                        // so it arrives here as a file entry) or a broken link
+                        // carries no content of its own: skip it, do not fail.
+                        .IsDir | .NotFound => (),
+                        _ => fail DotError.CopyFailed { msg: "cannot read ${e.path}" },
+                    },
+                }
             }
         }
     }

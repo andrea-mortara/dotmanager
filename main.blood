@@ -516,7 +516,7 @@ fn gh_needed(cfg: Config) -> bool needs { std.sys.Env } fails { DotError } {
 fn print_source_list(cfg: Config) needs { std.sys.Stdio, std.sys.Env } fails { DotError } {
     out("sources:\n")?
     for (n, p) in cfg.sources {
-        out("  ${n}  ${display_path(p)?}\n")?
+        out("  ${n}  ${display_path(expand_home(p)?)?}\n")?
     }
 }
 

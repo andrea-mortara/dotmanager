@@ -64,11 +64,26 @@ pub fn home() -> str needs { std.sys.Env } fails { DotError } {
     }
 }
 
-/// Expands a leading `~/` to the home directory; anything else passes through.
+/// Expands paths the way the prompts document them: a leading `~` becomes the
+/// home directory, a bare relative path means "relative to home", absolute
+/// paths pass through. Things that look like URLs (anything containing "://",
+/// e.g. an origin) are not paths and pass through untouched. Every source
+/// path goes through here, so a hand-edited or typed relative path still
+/// lands under $HOME.
 pub fn expand_home(s: str) -> str needs { std.sys.Env } fails { DotError } {
+    if std.text.find_sub_in(s, 0, s.len(), "://") is .Some(_) {
+        return "${s}"
+    }
+    if s == "~" {
+        return home()?
+    }
     if s.len() >= 2 && s[0..2] == "~/" {
         let h: str = home()?
         return "${h}${s[1..]}"
+    }
+    if s.len() > 0 && s[0..1] != "/" {
+        let h: str = home()?
+        return "${h}/${s}"
     }
     // A fresh owned copy: the borrowed parameter must not escape as owned.
     "${s}"
@@ -452,6 +467,20 @@ test "display_path shows home paths with a tilde" {
         assert display_path("/home/test")? == "~"
         // A sibling directory must not be mistaken for the home prefix.
         assert display_path("/home/testing")? == "/home/testing"
+    }
+}
+
+test "expand_home resolves tilde and home-relative paths" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/test")])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        assert expand_home("~/.config/kitty")? == "/home/test/.config/kitty"
+        assert expand_home("~")? == "/home/test"
+        // The add-more prompts document relative-to-home paths.
+        assert expand_home(".config/wal")? == "/home/test/.config/wal"
+        assert expand_home("/etc/hosts")? == "/etc/hosts"
+        // Origins are URLs, not paths: they must survive untouched.
+        assert expand_home("https://127.0.0.1:9/x.git")? == "https://127.0.0.1:9/x.git"
+        assert expand_home("")? == ""
     }
 }
 
