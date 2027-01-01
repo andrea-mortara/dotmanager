@@ -59,7 +59,10 @@ def main():
         # pushed, so the binary rebuilt from the fake tip carries the update
         # command and the rerun below exercises the installed binary.
         for name in os.listdir(SRC):
-            if name.endswith(".blood"):
+            # package.lock travels with the manifests: a package.blood that
+            # declares new dependencies without its matching lock would make
+            # the rebuild at the fake tip fail.
+            if name.endswith(".blood") or name == "package.lock":
                 shutil.copy2(os.path.join(SRC, name), os.path.join(work_src, name))
         git(work_src, "add", "-A")
         # The clone already carries whatever HEAD has: only when the checkout
