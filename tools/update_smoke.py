@@ -62,8 +62,11 @@ def main():
             if name.endswith(".blood"):
                 shutil.copy2(os.path.join(SRC, name), os.path.join(work_src, name))
         git(work_src, "add", "-A")
-        git(work_src, "-c", "user.name=t", "-c", "user.email=t@t",
-            "commit", "-m", "publish update feature")
+        # The clone already carries whatever HEAD has: only when the checkout
+        # holds uncommitted sources does the copy produce something to commit.
+        if git(work_src, "diff", "--cached", "--name-only") != "":
+            git(work_src, "-c", "user.name=t", "-c", "user.email=t@t",
+                "commit", "-m", "publish update feature")
         git(work_src, "push", "-q", pub, "main")
         # The "new release" waiting on the public repo; the work clone below
         # is made after both pushes, so it starts behind the fake tip.
