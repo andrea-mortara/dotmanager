@@ -35,6 +35,13 @@ def git(path, *args):
 def run_update(work, env_home):
     env = dict(os.environ)
     env["HOME"] = env_home
+    # The rebuild child resolves `blood` from PATH; a non-interactive shell
+    # may list an older toolchain first (0.0.28 refuses the lockfile pins),
+    # so pin the newer one when present — the suite tests the update flow,
+    # not PATH ordering.
+    newer = os.path.expanduser("~/.blood/bin")
+    if os.path.exists(os.path.join(newer, "blood")):
+        env["PATH"] = newer + ":" + env.get("PATH", "")
     proc = subprocess.run([os.path.join(work, "dotmanager"), "update"],
                           env=env, capture_output=True, text=True, timeout=600)
     return proc.returncode, proc.stdout + proc.stderr
