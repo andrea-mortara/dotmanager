@@ -93,6 +93,8 @@ def make_home(prefix, with_sources=True):
     # never fail the scan (the owner's ~/.qwen holds both).
     os.symlink("../beta", os.path.join(alpha, "linkdir"))
     os.symlink("nowhere", os.path.join(alpha, "broken-link"))
+    # A link to a regular file syncs its content as an ordinary file.
+    os.symlink("settings.txt", os.path.join(alpha, "filelink"))
     if not with_sources:
         pass
     return root, home, bare, alpha, beta
@@ -128,6 +130,11 @@ def main():
     checks["repo has manifest.json"] = "manifest.json" in tree
     checks[".env never reached the repo"] = not any(p.endswith(".env") for p in tree)
     checks["symlinks stay out of the repo"] = not any("linkdir" in p or "broken-link" in p for p in tree)
+    checks["file link synced as ordinary file"] = "alpha/filelink" in tree
+    if "alpha/filelink" in tree:
+        refs = git_bare(bare, "for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n")[0]
+        link_content = git_bare(bare, "show", "refs/heads/" + refs + ":alpha/filelink")
+        checks["file link holds the target content"] = link_content.strip() == "alpha file"
     checks["output lists the skipped path"] = "skipped (deny list): .env" in text
     manifest_path = os.path.join(home, DATA, "repo", "manifest.json")
     ok_manifest = False
@@ -232,6 +239,30 @@ def main():
     with open(os.path.join(kitty_src, "kitty.conf"), "w") as f:
         f.write("tui test\n")
     checks["tui wizard"] = tui_wizard_check(home3, bare3, mango, kitty_src)
+
+    # ------------------------------------------------------------------
+    # Phase 9: the push offer on a plain run.
+    # ------------------------------------------------------------------
+    root4, home4, bare4, alpha4, _ = make_home("dm-offer-", with_sources=False)
+    cleanup.append(root4)
+    code, _ = run(home4, ["--sync", "--non-interactive", "--yes",
+                          "--source", "alpha=" + alpha4, "--origin", bare4])
+    checks["offer phase first sync"] = code == 0
+    commits_before = bare_count(bare4)
+    with open(os.path.join(alpha4, "settings.txt"), "a") as f:
+        f.write("offer change\n")
+    code, text = run(home4, ["--source", "alpha=" + alpha4, "--origin", bare4],
+                     stdin_data="y\n")
+    checks["plain run asks to push"] = "push updates now?" in text
+    checks["answer y pushes"] = code == 0 and bare_count(bare4) == commits_before + 1
+    with open(os.path.join(alpha4, "settings.txt"), "a") as f:
+        f.write("second change\n")
+    code, text = run(home4, ["--source", "alpha=" + alpha4, "--origin", bare4],
+                     stdin_data="\n")
+    checks["empty answer leaves the change waiting"] = bare_count(bare4) == commits_before + 1
+    checks["second run asks again"] = "push updates now?" in text
+    code, text = run(home4, ["--source", "alpha=" + alpha4, "--origin", bare4, "--yes"])
+    checks["yes answers the offer"] = code == 0 and bare_count(bare4) == commits_before + 2
 
     # ------------------------------------------------------------------
     failed = [name for name, ok in checks.items() if not ok]

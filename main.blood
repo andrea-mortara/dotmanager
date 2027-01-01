@@ -163,9 +163,12 @@ fn remote_fingerprint(repo: Repo, name: str, deny: [str], allow: [str]) -> str n
 }
 
 /// Prints the status table to stdout; also the only thing `--status` does.
-fn print_status(cfg: Config, repo: Repo, state: StateFile, color: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+/// Returns one row per source so the caller can offer a push without
+/// hashing the trees a second time.
+fn print_status(cfg: Config, repo: Repo, state: StateFile, color: bool) -> Vec<(str, SyncState)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
     out("dotmanager status — repo: ${repo.url}\n")?
     out("${pad_right("source", 12)}${pad_right("local", 9)}${pad_right("pushed", 9)} state\n")?
+    let rows: Vec<(str, SyncState)> = []
     for (name, path) in cfg.sources {
         let local: str = expand_home(path)?
         let local_fp: str = folder_fingerprint(local, DEFAULT_DENY, cfg.allows)?
@@ -175,7 +178,9 @@ fn print_status(cfg: Config, repo: Repo, state: StateFile, color: bool) needs { 
         let st: SyncState = sync_state_of(local_fp, remote_fp, prev)
         out(status_row(color, name, local_fp, pushed, st))?
         out("\n")?
+        rows.push(("${name}", st))
     }
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -605,7 +610,40 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     // Status on every run, before acting (requirement 7).
     let repo: Repo = ensure_repo(cfg, animate)?
     let state: StateFile = load_state()?
-    print_status(cfg, repo, state, stdout_is_tty())?
+    let rows: Vec<(str, SyncState)> = print_status(cfg, repo, state, stdout_is_tty())?
+    // The push offer: a plain run ends by asking whether to push what is
+    // waiting, so --sync stays for scripted use but is not a chore to
+    // remember. --yes answers the question for you, --non-interactive and
+    // --status skip the offer entirely.
+    if !flags.sync && !flags.restore && !flags.delete && !flags.non_interactive && !flags.status {
+        let pending: u64 = 0
+        for (_, st) in rows {
+            if st == .LocalNewer || st == .BothChanged || st == .New {
+                pending = pending + 1
+            }
+        }
+        if pending > 0 {
+            let answer: Option<str> = if flags.yes {
+                .Some("yes")
+            } else {
+                let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+                ask_line("push updates now? [y/N]: ", mut reader)
+            }
+            match answer {
+                .Some(a) => {
+                    if a == "y" || a == "Y" || a == "yes" {
+                        do_sync(cfg, repo, CliFlags {
+                            status: flags.status, sync: true, restore: flags.restore,
+                            delete: flags.delete, setup: flags.setup, dry_run: flags.dry_run,
+                            yes: true, quiet: flags.quiet, non_interactive: flags.non_interactive,
+                            sources: flags.sources.clone(), origin: "${flags.origin}",
+                        }, animate)?
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
     // Then the requested action.
     if flags.sync {
         do_sync(cfg, repo, flags, animate)?

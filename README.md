@@ -21,6 +21,9 @@ flow. No daemon, no database: a folder, a git repo and a manifest.
   prunes old backups. Local data is never destroyed without a backup.
 - **Status** on every run shows `source | local | pushed | state` with direction awareness:
   `up-to-date`, `local newer (push)`, `remote newer (pull)`, `both changed`, `new (push)`.
+- **Push offer**: a plain run ends by asking `push updates now? [y/N]` whenever something is
+  waiting — `--sync` stays for scripted use, `--yes` answers for you, `--non-interactive` and
+  `--status` skip the question.
 - **Delete** removes a source from the repo (`git rm -r` + manifest update + commit + push), never
   touches the local folder.
 

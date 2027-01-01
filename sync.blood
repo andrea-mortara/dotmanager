@@ -556,10 +556,34 @@ fn ensure_parent(path: str) needs { std.sys.Fs } fails { DotError } {
     try { std.sys.Fs.make_dir_all(parent)? } catch { _ => fail DotError.CopyFailed { msg: "cannot create ${parent}" } }
 }
 
-/// Copies one file, creating its parents.
+/// The path a copy should read from: a symlink resolves to its target
+/// (relative targets join with the link's directory), anything else stays.
+/// Stat is lstat here: a link answers Symlink without touching its target.
+fn resolve_link(src: str) -> str needs { std.sys.Fs } fails { DotError } {
+    let st_out: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(src)?) } catch { _ => .Err(std.sys.IoError { kind: .NotFound, path: "${src}" }) }
+    match st_out {
+        .Err(_) => "${src}",
+        .Ok(st) => match st.kind {
+            .Symlink => {
+                let target: str = try { std.sys.Fs.read_link(src)? } catch { _ => "${src}" }
+                if target.len() > 0 && target[0..1] == "/" {
+                    return target
+                }
+                let parent: str = try { std.path.parent(src)? } catch { std.NotFound { .. } => return "${src}" }
+                std.path.join_in(.Posix, parent, target)
+            },
+            _ => "${src}",
+        },
+    }
+}
+
+/// Copies one file, creating its parents. Symlink sources resolve to their
+/// target first: the copy lands as an ordinary file (the dereference policy),
+/// and copy_file on the link itself is exactly what failed in the field.
 fn copy_one(src: str, dst: str) needs { std.sys.Fs } fails { DotError } {
+    let real: str = resolve_link(src)?
     ensure_parent(dst)?
-    let _: u64 = try { std.sys.Fs.copy_file(src, dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot copy ${dst}" } }
+    let _: u64 = try { std.sys.Fs.copy_file(real, dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot copy ${dst}" } }
 }
 
 /// What one sync_into run did.
