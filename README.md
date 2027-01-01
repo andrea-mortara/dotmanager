@@ -64,6 +64,14 @@ binary into `~/.local/bin`, the copy would go stale.
 Rebuilding from your own repo afterwards: point `dotmanager` at it (the wizard's "restore all now"
 offer does it in one flow), or run `dotmanager --restore --yes`.
 
+## Updating dotmanager itself
+
+`dotmanager update` fast-forwards the checkout the running binary lives in (resolved through
+`/proc/self/exe`, so the `~/.local/bin` symlink needs no special handling) from its public repo,
+then runs `blood build` there. It refuses a dirty working tree (your changes are never stashed or
+overwritten), reports a diverged history instead of rewriting it, and tells you when it is already
+up to date. Since the symlink follows the rebuilt binary, no reinstall is needed.
+
 ## Usage
 
 ```
@@ -74,6 +82,7 @@ dotmanager [--status|--sync|--restore|--delete] [options]
   --restore           pull the repo back over the local folders (with backups)
   --delete            remove sources from the repo (asks before each)
   --setup             re-run the first-run wizard with the saved config
+  update              update this checkout from its public repo and rebuild
   --dry-run           plan only; change nothing
   --yes, -y           confirm every prompt
   --quiet, -q         no spinner animation
@@ -157,6 +166,7 @@ blood test                        # 42 unit tests
 python3 tools/smoke.py             # 12-phase integration test, no GitHub needed
 python3 tools/https_smoke.py       # https auth chain test (local 401 server)
 python3 tools/render_screenshots.py  # re-render docs/screenshots/*.png
+python3 tools/update_smoke.py        # `dotmanager update` self-test, no GitHub needed
 ```
 
 The smoke tests drive the real binary against `git init --bare` origins in temporary HOMEs — your

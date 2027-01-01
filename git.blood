@@ -493,6 +493,88 @@ pub fn now_stamp() -> str needs { std.sys.Clock } {
 }
 
 // ---------------------------------------------------------------------------
+// Self-update
+// ---------------------------------------------------------------------------
+
+/// Parses a decimal count out of git output, whitespace tolerant; garbage is 0.
+fn parse_count(s: str) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 48 && c <= 57 {
+            v = v * 10 + (c - 48).to_u64()
+        }
+        i = i + 1
+    }
+    v
+}
+
+/// The directory the running binary lives in: /proc/self/exe resolves the
+/// whole symlink chain (the ~/.local/bin link included) to the real file, and
+/// its parent is the checkout the update should fast-forward.
+fn self_dir() -> str needs { std.sys.Fs } fails { DotError } {
+    let exe: str = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { _ => fail DotError.Config { msg: "cannot resolve the running binary (/proc/self/exe)" } }
+    let dir: str = try { std.path.parent(exe)? } catch { std.NotFound { .. } => fail DotError.Config { msg: "cannot resolve the directory of ${exe}" } }
+    return dir
+}
+
+/// `dotmanager update`: fast-forward this checkout from its public repo and
+/// rebuild the binary the symlink points at. Safety first, like everywhere
+/// else: a dirty working tree is refused (never stashed, never overwritten),
+/// anything that is not a fast-forward is reported and left alone, and the
+/// rebuild runs as a child, so a failed build leaves the updated sources
+/// intact for a manual `blood build`.
+pub fn self_update(animate: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let dir: str = self_dir()?
+    let rem: ToolResult = run_tool("git", ["remote", "get-url", "origin"], dir, "", animate)
+    if !tool_ok(rem) {
+        fail DotError.Git { msg: "${dir} is not a git checkout with an origin remote" }
+    }
+    let url: str = "${rem.stdout.trim()}"
+    out("updating ${dir} from ${url}\n")?
+    let f: ToolResult = run_tool("git", ["fetch", "origin"], dir, "fetching origin", animate)
+    if !tool_ok(f) {
+        fail DotError.Git { msg: "git fetch failed: ${first_line(f.stderr)}" }
+    }
+    let behind_s: ToolResult = run_tool("git", ["rev-list", "--count", "HEAD..FETCH_HEAD"], dir, "", animate)
+    let ahead_s: ToolResult = run_tool("git", ["rev-list", "--count", "FETCH_HEAD..HEAD"], dir, "", animate)
+    if !tool_ok(behind_s) || !tool_ok(ahead_s) {
+        fail DotError.Git { msg: "git rev-list failed while comparing with the public repo" }
+    }
+    let behind: u64 = parse_count("${behind_s.stdout}")
+    let ahead: u64 = parse_count("${ahead_s.stdout}")
+    if ahead > 0 && behind > 0 {
+        fail DotError.Diverged
+    }
+    if behind == 0 {
+        if ahead > 0 {
+            out("already up to date (the local checkout is ${ahead} commit(s) ahead of the public repo; nothing to do)\n")?
+        } else {
+            out("already up to date\n")?
+        }
+        return
+    }
+    let st: ToolResult = run_tool("git", ["status", "--porcelain"], dir, "", animate)
+    if !tool_ok(st) {
+        fail DotError.Git { msg: "git status failed: ${first_line(st.stderr)}" }
+    }
+    if st.stdout.trim() != "" {
+        fail DotError.Config { msg: "the working tree of ${dir} has local changes; commit or stash them before updating" }
+    }
+    let m: ToolResult = run_tool("git", ["merge", "--ff-only", "FETCH_HEAD"], dir, "updating checkout", animate)
+    if !tool_ok(m) {
+        fail DotError.Diverged
+    }
+    let b: ToolResult = run_tool("blood", ["build"], dir, "rebuilding dotmanager", animate)
+    if !tool_ok(b) {
+        fail DotError.Git { msg: "sources updated but the rebuild failed: ${first_line(b.stderr)}; run `blood build` in ${dir}" }
+    }
+    out("updated ${dir}: ${behind} commit(s) pulled, rebuilt\n")?
+    return
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
