@@ -357,6 +357,42 @@ pub struct PushOutcome {
     pub commit: str,
 }
 
+/// Best-effort failure notice: desktop notify-send when available, plus an
+/// ntfy push when notify_ntfy is configured. Absent tools or an unreachable
+/// broker stay silent — a notification must never fail the operation.
+pub fn notify_failure(cfg: Config, msg: str) needs { std.sys.Process, std.sys.Stdio } {
+    let body: str = "${msg}"
+    let desktop: ToolResult = run_tool("notify-send", ["dotmanager", "${body}"], "", "", false)
+    if !tool_ok(desktop) {
+        ()
+    }
+    match cfg.notify_ntfy {
+        .Some(t) => {
+            if t != "" {
+                let url: str = "https://ntfy.sh/${t}"
+                let post: ToolResult = run_tool("curl", ["-s", "-m", "10", "-X", "POST", "-d", body, url], "", "", false)
+                if !tool_ok(post) {
+                    ()
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Pushes through push_head and, when it fails, fires notify_failure and lets
+/// the failure travel on: the notification never swallows or changes it.
+pub fn push_head_notified(cfg: Config, repo: Repo, animate: bool) needs { std.sys.Process, std.sys.Stdio } fails { DotError } {
+    let res: std.Result<(), DotError> = try { .Ok(push_head(repo, animate)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => return,
+        .Err(e) => {
+            notify_failure(cfg, "push rifiutato: ${err_text(e)}")
+            fail e
+        },
+    }
+}
+
 /// Stages everything, commits when there is something to commit, pushes, and
 /// reports what happened. A rejected push fails PushRejected and is never
 /// retried; the working tree keeps its staged state either way.
@@ -373,7 +409,7 @@ pub fn stage_commit_push(cfg: Config, repo: Repo, message: str, animate: bool) -
         // Nothing to commit does not mean nothing to push: a local commit
         // left behind by an earlier failed run still waits on the remote,
         // and the working tree alone cannot reveal it.
-        push_head(repo, animate)?
+        push_head_notified(cfg, repo, animate)?
         return PushOutcome { committed: false, changed_files: 0, commit: head_commit(repo.dir, false) }
     }
     let changed: u64 = status.stdout.lines().len()
@@ -384,7 +420,7 @@ pub fn stage_commit_push(cfg: Config, repo: Repo, message: str, animate: bool) -
     if !tool_ok(commit) {
         fail DotError.Git { msg: "git commit failed: ${first_line(commit.stderr)}" }
     }
-    push_head(repo, animate)?
+    push_head_notified(cfg, repo, animate)?
     PushOutcome { committed: true, changed_files: changed, commit: head_commit(repo.dir, false) }
 }
 

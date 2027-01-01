@@ -36,6 +36,8 @@ pub struct Config {
     pub ui_port: Option<u64>,
     /// https token; only read in https mode, never printed, never committed.
     pub token: Option<str>,
+    /// ntfy topic for phone pushes on failed pushes; "" or absent = off.
+    pub notify_ntfy: Option<str>,
     /// Enabled sources as name=path pairs, in selection order.
     pub sources: Vec<(str, str)>,
     /// Extra deny patterns beyond the built-in default deny list.
@@ -53,6 +55,7 @@ pub fn default_config() -> Config {
         keep_backups: .None,
         ui_port: .None,
         token: .None,
+        notify_ntfy: .None,
         sources: [],
         excludes: [],
         allows: [],
@@ -237,6 +240,10 @@ pub fn parse_config_text(text: str) -> ConfigParse {
                         if val != "" {
                             cfg.token = .Some(val)
                         }
+                    } else if key == "notify_ntfy" {
+                        if val != "" {
+                            cfg.notify_ntfy = .Some(val)
+                        }
                     } else if key == "source" {
                         // name=path; the path may itself contain '=' characters.
                         match std.text.find_sub_in(val, 0, val.len(), "=") {
@@ -372,6 +379,8 @@ pub fn config_text(cfg: Config) -> str {
     out = "${out}ui_port: ${ui_p}\n"
     out = "${out}# https token (auth_mode: https); read from DOTMANAGER_TOKEN first.\n"
     out = "${out}token: ${q(match cfg.token { .Some(t) => t, .None => "" })}\n"
+    out = "${out}# ntfy topic for phone pushes on failed pushes; empty = off.\n"
+    out = "${out}notify_ntfy: ${q(match cfg.notify_ntfy { .Some(t) => t, .None => "" })}\n"
     for (name, path) in cfg.sources {
         out = "${out}source: ${q("${name}=${path}")}\n"
     }
@@ -411,7 +420,7 @@ pub fn save_config(cfg: Config) -> str needs { std.sys.Fs, std.sys.Env } fails {
 // ---------------------------------------------------------------------------
 
 test "parse_config_text reads every key" {
-    let text: str = "# dotmanager settings\nrepo: \"my-dotfiles\"\nauth_mode: \"https\"\norigin: \"https://github.com/x/y.git\"\nuser: x\nkeep_backups: 7\ntoken: \"ghp_secret\"\nsource: \"mangowm=~/.config/mango\"\nsource: \"pvetop=~/pvetop\"\nexclude: \"*.bak\"\nallow: \"notes/token-notes.md\"\n"
+    let text: str = "# dotmanager settings\nrepo: \"my-dotfiles\"\nauth_mode: \"https\"\norigin: \"https://github.com/x/y.git\"\nuser: x\nkeep_backups: 7\ntoken: \"ghp_secret\"\nnotify_ntfy: \"ntfy-topic\"\nsource: \"mangowm=~/.config/mango\"\nsource: \"pvetop=~/pvetop\"\nexclude: \"*.bak\"\nallow: \"notes/token-notes.md\"\n"
     let parsed: ConfigParse = parse_config_text(text)
     assert parsed.warns.len() == 0
     assert parsed.cfg.repo == .Some("my-dotfiles")
@@ -420,6 +429,7 @@ test "parse_config_text reads every key" {
     assert parsed.cfg.user == .Some("x")
     assert parsed.cfg.keep_backups == .Some(7)
     assert parsed.cfg.token == .Some("ghp_secret")
+    assert parsed.cfg.notify_ntfy == .Some("ntfy-topic")
     assert parsed.cfg.sources.len() == 2
     assert parsed.cfg.sources[0] == ("mangowm", "~/.config/mango")
     assert parsed.cfg.excludes == ["*.bak"]
@@ -482,6 +492,7 @@ test "resolved values fill the defaults" {
             keep_backups: .None,
             ui_port: .None,
             token: .None,
+            notify_ntfy: .None,
             sources: [],
             excludes: [],
             allows: [],
@@ -537,6 +548,7 @@ test "config_text round-trips through the parser" {
         keep_backups: .Some(9),
         ui_port: .Some(47999),
         token: .Some("tok"),
+        notify_ntfy: .Some("topic-x"),
         sources: [("mangowm", "~/.config/mango"), ("kitty", "~/x=y")],
         excludes: ["*.bak"],
         allows: ["keep/token.md"],
@@ -548,6 +560,7 @@ test "config_text round-trips through the parser" {
     assert back.keep_backups == .Some(9)
     assert back.ui_port == .Some(47999)
     assert back.token == .Some("tok")
+    assert back.notify_ntfy == .Some("topic-x")
     // A path containing '=' must survive the name=path round-trip.
     assert back.sources.len() == 2
     assert back.sources[0] == ("mangowm", "~/.config/mango")

@@ -38,6 +38,9 @@ flow. No daemon, no database: a folder, a git repo and a manifest.
 - **Time travel** (`dotmanager log SOURCE`): the repo's commits for a source, newest first by date;
   pick one and restore any single file from it — the current copy is backed up first.
 - **Completions** (`dotmanager completion bash|zsh`): tab-complete actions, flags and source names.
+- **Failure notices**: a rejected push or a failed web job rings the desktop via `notify-send`
+  when available, and your phone via ntfy when `notify_ntfy` is configured — best-effort, it
+  never changes the outcome of the operation.
 - **Web UI** (`dotmanager ui`, also `--ui-serve`): a server-rendered dashboard on your LAN
   (blood-web v4, no hand-written JavaScript): the three automatic facts, one row per source with
   its state badge, the JSON API (`/api/state`, `/api/diff`), sync and pull behind a confirmation
@@ -100,7 +103,7 @@ up to date. Since the symlink follows the rebuilt binary, no reinstall is needed
 ## Usage
 
 ```
-dotmanager [update|pull|ui|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]
+dotmanager [update|pull|undo|ui|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]
 
 Actions (without one, dotmanager prints the status table and stops):
   --status            show the status table only
@@ -110,6 +113,7 @@ Actions (without one, dotmanager prints the status table and stops):
   --setup             re-run the first-run wizard with the saved config
   update              update this checkout from its public repo and rebuild
   pull                alias of --restore
+  undo                revert the last sync commit and push the revert
   ui                  open the web ui in a browser and keep serving from
                       this terminal (the printed URL is the fallback link)
   log SOURCE          list the repo's commits for SOURCE, newest first, and
@@ -156,6 +160,8 @@ allow: "notes/token-notes.md"
 keep_backups: 5
 # https token; read from DOTMANAGER_TOKEN first
 token: ""
+# ntfy topic for phone pushes on failed pushes; empty = off
+notify_ntfy: ""
 # port for the web ui (an ephemeral one when taken; always printed at start)
 ui_port: 47831
 ```

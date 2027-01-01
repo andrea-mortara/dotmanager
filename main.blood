@@ -552,7 +552,7 @@ fn do_undo(cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs { std.
         let _ = abort
         fail DotError.Git { msg: "il revert non si applica (conflitto con modifiche successive); il clone è tornato com'era" }
     }
-    push_head(repo, animate)?
+    push_head_notified(cfg, repo, animate)?
     let new_head: str = head_commit(repo.dir, false)
     out("annullato: nuovo commit ${new_head[0..8]} sul remoto. Le cartelle locali non si toccano: lo status mostrerà di nuovo 'local newer' finché il prossimo sync riporterà sul remoto ciò che il revert ha tolto\n")?
     return
@@ -671,6 +671,7 @@ fn do_delete(move cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs
         keep_backups: cfg.keep_backups,
         ui_port: cfg.ui_port,
         token: cfg.token,
+        notify_ntfy: cfg.notify_ntfy,
         sources: kept_sources,
         excludes: cfg.excludes,
         allows: cfg.allows,
@@ -725,6 +726,7 @@ fn replace_source(cfg: Config, name: str, path: str) -> Config {
         keep_backups: cfg.keep_backups,
         ui_port: cfg.ui_port,
         token: cfg.token.clone(),
+        notify_ntfy: cfg.notify_ntfy.clone(),
         sources,
         excludes: cfg.excludes.clone(),
         allows: cfg.allows.clone(),
@@ -831,6 +833,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             keep_backups: base.keep_backups,
             ui_port: base.ui_port,
             token: base.token,
+            notify_ntfy: base.notify_ntfy,
             sources: base.sources,
             excludes: base.excludes,
             allows: base.allows,
@@ -1013,6 +1016,7 @@ fn replace_all_sources(move cfg: Config, move sources: Vec<(str, str)>) -> Confi
         keep_backups: cfg.keep_backups,
         ui_port: cfg.ui_port,
         token: cfg.token.clone(),
+        notify_ntfy: cfg.notify_ntfy.clone(),
         sources,
         excludes: cfg.excludes.clone(),
         allows: cfg.allows.clone(),
@@ -1126,12 +1130,14 @@ test "replace_source keeps the other settings" {
         keep_backups: .Some(3),
         ui_port: .None,
         token: .None,
+        notify_ntfy: .Some("t"),
         sources: [("a", "/a"), ("b", "/b")],
         excludes: [],
         allows: [],
     }
     let next: Config = replace_source(cfg, "a", "/a2")
     assert next.repo == .Some("x")
+    assert next.notify_ntfy == .Some("t")
     assert next.keep_backups == .Some(3)
     assert next.sources.len() == 2
     assert next.sources[0] == ("a", "/a2")

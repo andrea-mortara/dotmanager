@@ -990,6 +990,10 @@ fn job_route(id: str, token: str, kind: str) -> http.Response needs { std.sys.Fs
 /// afterwards, so the cache never grows.
 fn job_step_page(mut job: UiJob) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
     if job.phase == "running" {
+        // The failure notice reaches the owner's desktop/phone too, exactly
+        // like the CLI side: best-effort, loaded before any step can fail.
+        let cfg_res: std.Result<Option<Config>, DotError> = try { .Ok(load_saved()?) } catch { e => .Err(e) }
+        let cfg: Config = match cfg_res { .Ok(.Some(c)) => c, _ => default_config() }
         let outcome: std.Result<(), DotError> = try { .Ok(job_step_run(mut job)?) } catch { e => .Err(e) }
         match outcome {
             .Ok(_) => (),
@@ -997,6 +1001,7 @@ fn job_step_page(mut job: UiJob) -> http.Response needs { std.sys.Fs, std.sys.En
                 job.phase = "failed"
                 job.err = "${err_text(e)}"
                 job.log.push("errore: ${err_text(e)}")
+                notify_failure(cfg, "job fallito: ${err_text(e)}")
             },
         }
         // The final phase runs in the same request as the last step: a
@@ -1010,6 +1015,7 @@ fn job_step_page(mut job: UiJob) -> http.Response needs { std.sys.Fs, std.sys.En
                     job.phase = "failed"
                     job.err = "${err_text(e)}"
                     job.log.push("errore: ${err_text(e)}")
+                    notify_failure(cfg, "job fallito: ${err_text(e)}")
                 },
             }
         }
@@ -1279,6 +1285,7 @@ fn remove_source(cfg: Config, name: str) -> Config {
         keep_backups: cfg.keep_backups,
         ui_port: cfg.ui_port,
         token: cfg.token.clone(),
+        notify_ntfy: cfg.notify_ntfy.clone(),
         sources,
         excludes: cfg.excludes.clone(),
         allows: cfg.allows.clone(),
