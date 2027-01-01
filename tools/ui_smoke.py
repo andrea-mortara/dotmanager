@@ -146,9 +146,18 @@ def main():
         css_resp = urllib.request.urlopen(f"http://127.0.0.1:{UI_PORT}/ui.css", timeout=10)
         checks["stylesheet serves as text/css"] = css_resp.headers.get("Content-Type", "").startswith("text/css")
 
+        # --- the M3 dashboard content: the three automatic facts in the
+        # header and one sources-table row, server-rendered from /api/state ---
+        checks["page has the three facts"] = all(
+            x in page for x in ("Versione", "Commit locale", "Commit remoto")
+        )
+        checks["page has the sources table"] = "Sorgenti" in page and "<table" in page
+        checks["page lists the source row"] = "alpha" in page and "up-to-date" in page
+
         # --- /api/state schema and fresh state right after the sync ---
         state = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
         checks["state has the version"] = re.fullmatch(r"\d+\.\d+\.\d+", state.get("version", "")) is not None
+        checks["page shows the api version"] = state.get("version", "") in page
         checks["state names the origin"] = bare in state.get("repo_url", "")
         checks["state has the local commit"] = len(state.get("local_commit", "")) >= 7
         checks["state has the remote commit"] = len(state.get("remote_commit", "")) >= 7

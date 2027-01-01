@@ -129,7 +129,7 @@ pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std
             return r
         }
         match req.route_id() {
-            RT_HOME => home_response(api_base(req)),
+            RT_HOME => home_handler(api_base(req)),
             RT_CSS => css_response(),
             RT_RUNTIME => web.http.serve_runtime_prefix(req) ?? http.Response.status(404),
             RT_STATE => state_handler(),
@@ -169,6 +169,22 @@ h1 { margin: 0 0 0.5rem; font-size: 1.35rem; }
 .api a:hover { text-decoration: underline; }
 button.copy { margin-top: 1.25rem; background: rgb(233,164,32); color: #1a140c; border: 0; border-radius: 8px; padding: 0.6rem 1.1rem; font-weight: 600; cursor: pointer; transition: opacity 0.15s ease; }
 button.copy:hover { opacity: 0.88; }
+h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+.mono { font-family: ui-monospace, "SFMono-Regular", monospace; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; margin-top: 1.5rem; }
+.stat { background: #161b22; border: 1px solid #21262d; border-radius: 12px; padding: 0.9rem 1.1rem; }
+.stat-label { color: #8b949e; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.stat-value { font-size: 1.25rem; font-weight: 700; margin-top: 0.3rem; color: rgb(233,164,32); word-break: break-all; }
+.sources { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.sources th { text-align: left; color: #8b949e; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; padding: 0.4rem 0.6rem; border-bottom: 1px solid #21262d; }
+.sources td { padding: 0.55rem 0.6rem; border-bottom: 1px solid #21262d; vertical-align: top; }
+.sources tr:last-child td { border-bottom: 0; }
+.fp { color: #8b949e; font-size: 0.82rem; }
+.badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
+.badge-ok { background: rgba(88,214,110,0.15); color: rgb(88,214,110); }
+.badge-push { background: rgba(233,164,32,0.15); color: rgb(233,164,32); }
+.badge-pull { background: rgba(97,175,239,0.15); color: rgb(97,175,239); }
+.badge-warn { background: rgba(248,81,73,0.15); color: rgb(248,81,73); }
 .foot { margin-top: 2rem; color: #8b949e; font-size: 0.8rem; }
 """
 }
@@ -178,12 +194,9 @@ fn css_response() -> http.Response {
     return http.Response.text(200, ui_css()).with_content_type("text/css; charset=utf-8")
 }
 
-/// The skeleton page (milestone M2): blood-web SSR with the tap runtime —
-/// server-rendered HTML, no hand-written JS, one declarative action proving
-/// the runtime chain works end to end. Modern-web look: dark theme, card
-/// layout, system fonts, amber/green accents.
-fn home_response(api_url: str) -> http.Response {
-    let head: web.Head = web.Head {
+/// The shared page head: dark theme stylesheet plus the tap runtime script.
+fn ui_head() -> web.Head {
+    return web.Head {
         title: "dotmanager ui",
         description: "Local web UI for dotmanager",
         styles: ["/ui.css"],
@@ -191,15 +204,125 @@ fn home_response(api_url: str) -> http.Response {
             web.Head.Tag.script(web.runtime.tap_url()),
         ],
     }
-    return web.http.page(head, .Tap) { v =>
+}
+
+/// The badge colour class for a sync-state label.
+fn state_badge(state: str) -> str {
+    if state == "up-to-date" {
+        "badge-ok"
+    } else if state == "remote newer (pull)" {
+        "badge-pull"
+    } else if state == "both changed (choose direction)" {
+        "badge-warn"
+    } else {
+        "badge-push"
+    }
+}
+
+/// Loads the config and builds the state payload for the home page.
+fn home_state() -> UiState needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    return ui_state(cfg)?
+}
+
+/// The home route: render the dashboard from the live state, or a degraded
+/// page that still exposes the API links when the state cannot be read.
+fn home_handler(api_url: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let built: std.Result<UiState, DotError> = try { .Ok(home_state()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(st) => home_response(st, api_url),
+        .Err(e) => home_error_page(api_url, err_text(e)),
+    }
+}
+
+/// The dashboard (milestone M3): the three automatic facts in the header,
+/// one table row per source, and the JSON API links with the copy action.
+/// Server-rendered with blood-web, no hand-written JS.
+fn home_response(st: UiState, api_url: str) -> http.Response {
+    return web.http.page(ui_head(), .Tap) { v =>
         v.main(class: "shell") { v =>
             v.header(class: "top") { v =>
                 v.span(class: "brand") { v => v.text("dotmanager") }
-                v.span(class: "sub") { v => v.text("web ui — skeleton M2") }
+                v.span(class: "sub") { v => v.text("web ui") }
+            }
+            v.div(class: "stats") { v =>
+                v.div(class: "stat") { v =>
+                    v.div(class: "stat-label") { v => v.text("Versione") }
+                    v.div(class: "stat-value") { v => v.text(st.version) }
+                }
+                v.div(class: "stat") { v =>
+                    v.div(class: "stat-label") { v => v.text("Commit locale") }
+                    v.div(class: "stat-value mono") { v => v.text(fp_short(st.local_commit)) }
+                }
+                v.div(class: "stat") { v =>
+                    v.div(class: "stat-label") { v => v.text("Commit remoto") }
+                    v.div(class: "stat-value mono") { v => v.text(fp_short(st.remote_commit)) }
+                }
             }
             v.div(class: "card") { v =>
-                v.h1 { v => v.text("Server locale attivo") }
-                v.div(class: "muted") { v => v.text("Questa pagina è renderizzata dal server con blood-web (SSR + runtime tap, zero JS scritto a mano). Lo stato del sync arriva dalla API JSON qui sotto.") }
+                v.h2 { v => v.text("Sorgenti") }
+                v.table(class: "sources") { v =>
+                    v.thead { v =>
+                        v.tr { v =>
+                            v.th { v => v.text("Nome") }
+                            v.th { v => v.text("Percorso") }
+                            v.th { v => v.text("Stato") }
+                            v.th { v => v.text("Locale") }
+                            v.th { v => v.text("Pushati") }
+                        }
+                    }
+                    v.tbody { v =>
+                        for i in 0..st.sources.len() {
+                            let row = st.sources[i]
+                            let badge_cls = "badge ${state_badge(row.state)}"
+                            v.tr { v =>
+                                v.td { v => v.text(row.name) }
+                                v.td { v => v.text(row.path) }
+                                v.td { v => v.span(class: badge_cls) { v => v.text(row.state) } }
+                                v.td { v => v.span(class: "mono fp") { v => v.text(fp_short(row.local_fp)) } }
+                                v.td { v => v.span(class: "mono fp") { v => v.text(fp_short(row.pushed_fp)) } }
+                            }
+                        }
+                    }
+                }
+            }
+            v.div(class: "card") { v =>
+                v.h2 { v => v.text("API JSON") }
+                v.div(class: "muted") { v => v.text("La pagina mostra gli stessi dati della API qui sotto.") }
+                v.div(class: "api") { v =>
+                    v.el("a") { v =>
+                        v.attr("href", "/api/state")
+                        v.text("GET /api/state")
+                    }
+                    v.el("a") { v =>
+                        v.attr("href", "/api/diff")
+                        v.text("GET /api/diff")
+                    }
+                }
+                v.tap_button(.Copy { text: "${api_url}", done: "Copied" }, class: "copy") { v =>
+                    v.text("Copia link API")
+                }
+            }
+            v.div(class: "foot") { v => v.text("dotmanager · loopback only · blood-web v4") }
+        }
+    }
+}
+
+/// The degraded page: the state could not be read, so the header stays but
+/// the table is replaced by the failure text and the API links.
+fn home_error_page(api_url: str, msg: str) -> http.Response {
+    return web.http.page(ui_head(), .Tap) { v =>
+        v.main(class: "shell") { v =>
+            v.header(class: "top") { v =>
+                v.span(class: "brand") { v => v.text("dotmanager") }
+                v.span(class: "sub") { v => v.text("web ui") }
+            }
+            v.div(class: "card") { v =>
+                v.h1 { v => v.text("Stato non disponibile") }
+                v.div(class: "muted") { v => v.text(msg) }
                 v.div(class: "api") { v =>
                     v.el("a") { v =>
                         v.attr("href", "/api/state")
