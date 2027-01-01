@@ -1,0 +1,230 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// The local web UI server: loopback-only HTTP, JSON state for the browser.
+//
+// The browser can never run git, so every answer is assembled here from the
+// same functions the CLI uses (fingerprints, diff_trees, the state file).
+// GET requests never create or modify anything: a missing clone is reported
+// as empty commits instead of triggering a clone. Secrets never travel: only
+// fingerprints, labels, hashes and paths are exposed.
+// ---------------------------------------------------------------------------
+
+// Route ids: stable numbers, one per endpoint.
+priv const RT_STATE: u32 = 1
+priv const RT_DIFF: u32 = 2
+
+/// One source row of the state payload: what the status table shows, as JSON.
+@derive(std.Json)
+pub struct UiSourceRow {
+    pub name: str,
+    pub path: str,
+    pub state: str,
+    pub local_fp: str,
+    pub pushed_fp: str,
+}
+
+/// GET /api/state: the three automatic facts plus one row per source.
+@derive(std.Json)
+pub struct UiState {
+    pub version: str,
+    pub repo_url: str,
+    pub local_commit: str,
+    pub remote_commit: str,
+    pub sources: Vec<UiSourceRow>,
+}
+
+/// One source of the diff payload.
+@derive(std.Json)
+pub struct UiDiffSource {
+    pub name: str,
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub removed: Vec<str>,
+}
+
+/// GET /api/diff: what a sync would change, per source.
+@derive(std.Json)
+pub struct UiDiff {
+    pub sources: Vec<UiDiffSource>,
+}
+
+/// The state payload: the version on this device, the clone's last commit,
+/// the origin's last commit, and the per-source rows. Read-only: no clone
+/// is created, nothing is fetched.
+pub fn ui_state(cfg: Config) -> UiState needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let deny: Vec<str> = deny_list(cfg)
+    let rdir: str = repo_dir()?
+    let has_clone: bool = try { std.sys.Fs.exists("${rdir}/.git")? } catch { std.sys.IoError { .. } => false }
+    let local_commit: str = ""
+    let remote_commit: str = ""
+    if has_clone {
+        local_commit = head_commit(rdir, false)
+        let ls: ToolResult = run_tool("git", ["ls-remote", "origin", "HEAD"], rdir, "", false)
+        if tool_ok(ls) {
+            let line: str = first_line(ls.stdout)
+            match std.text.find_sub_in(line, 0, line.len(), "\t") {
+                .Some(ix) => remote_commit = "${line[0..ix]}",
+                .None => remote_commit = "${line}",
+            }
+        }
+    }
+    let repo_url: str = match resolved_origin(cfg)? {
+        .Some(o) => o,
+        .None => resolved_repo(cfg),
+    }
+    let rows: Vec<UiSourceRow> = []
+    let state: StateFile = load_state()?
+    for (name_v, path_v) in cfg.sources {
+        let name: str = "${name_v}"
+        let local: str = expand_home(path_v)?
+        let local_fp: str = folder_fingerprint(local, deny, cfg.allows)?
+        let remote_fp: str = remote_fingerprint(Repo { dir: "${rdir}", url: "${repo_url}" }, name, deny, cfg.allows)?
+        let prev: Option<SourceState> = state_of_name(state, name)
+        // An owned copy: the match arm would otherwise hand a borrowed view
+        // into the row struct.
+        let pushed: str = match prev { .Some(p) => "${p.remote_fp}", .None => "" }
+        let st: SyncState = sync_state_of(local_fp, remote_fp, prev)
+        rows.push(UiSourceRow { name, path: display_path(local)?, state: sync_state_label(st), local_fp, pushed_fp: pushed })
+    }
+    return UiState { version: VERSION, repo_url, local_commit, remote_commit, sources: rows }
+}
+
+/// The diff payload: per source, the files a sync would add, modify and
+/// remove between the local tree and the repo working tree.
+pub fn ui_diff(cfg: Config) -> UiDiff needs { std.sys.Fs, std.sys.Env } fails { DotError } {
+    let deny: Vec<str> = deny_list(cfg)
+    let rdir: str = repo_dir()?
+    let sources: Vec<UiDiffSource> = []
+    for (name_v, path_v) in cfg.sources {
+        let name: str = "${name_v}"
+        let local: str = expand_home(path_v)?
+        let d: TreeDiff = diff_trees(local, "${rdir}/${name}", deny, cfg.allows)?
+        sources.push(UiDiffSource { name, added: d.added, modified: d.modified, removed: d.removed })
+    }
+    return UiDiff { sources }
+}
+
+// ---------------------------------------------------------------------------
+// The HTTP app
+// ---------------------------------------------------------------------------
+
+/// The app behind every endpoint: two read-only JSON routes. Failures inside
+/// a handler become JSON error bodies, never stack traces.
+pub layer DotUiApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/state", RT_STATE)?
+        b.add(.Get, "/api/diff", RT_DIFF)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) {
+            return r
+        }
+        match req.route_id() {
+            RT_STATE => state_handler(),
+            RT_DIFF => diff_handler(),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+/// One state answer: build it, or turn the failure into a JSON error body.
+fn state_handler() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let built: std.Result<http.Response, DotError> = try { .Ok(state_response()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => http.Response.error_json(500, "state_failed", err_text(e)),
+    }
+}
+
+fn state_response() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    let st: UiState = ui_state(cfg)?
+    return http.Response.json(200, st)
+}
+
+/// One diff answer, same error discipline as the state route.
+fn diff_handler() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let built: std.Result<http.Response, DotError> = try { .Ok(diff_response()?) } catch { e => .Err(e) }
+    match built {
+        .Ok(r) => r,
+        .Err(e) => http.Response.error_json(500, "diff_failed", err_text(e)),
+    }
+}
+
+fn diff_response() -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let cfg: Config = match load_saved()? {
+        .Some(c) => c,
+        .None => default_config(),
+    }
+    let d: UiDiff = ui_diff(cfg)?
+    return http.Response.json(200, d)
+}
+
+// ---------------------------------------------------------------------------
+// Serving
+// ---------------------------------------------------------------------------
+
+/// Binds the loopback-only server and serves until the process ends: the
+/// configured port when free, an ephemeral one otherwise. The URL is always
+/// printed so the run stays usable even when no browser ever opens.
+pub fn serve_ui(cfg: Config) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.App } fails { DotError } {
+    let (port64, warn): (u64, Option<str>) = resolved_ui_port(cfg)
+    match warn {
+        .Some(w) => std.sys.Stdio.eprintln("dotmanager ui: ${w}"),
+        .None => (),
+    }
+    let desired: u16 = port64.to_u16()
+    serve_ui_inner(desired)?
+}
+
+/// The serving body: bind the loopback listener (falling back to an ephemeral
+/// port), report the actual URL, then run the server until it stops. Every
+/// failure becomes a DotError; nothing here escapes as a raw socket error.
+fn serve_ui_inner(desired: u16) needs { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, http.App } fails { DotError } {
+    let bound: std.Result<std.os.Fd, std.sys.IoError> = try { .Ok(http.listen_on(http.LOOPBACK, desired)?) } catch { e => .Err(e) }
+    let fd: std.os.Fd = match bound {
+        .Ok(f) => f,
+        .Err(_) => {
+            // The configured port is taken: an ephemeral port keeps the tool
+            // usable instead of failing the run.
+            std.sys.Stdio.eprintln("dotmanager ui: port ${desired} is in use; using an ephemeral one")
+            try { http.listen_on(http.LOOPBACK, 0)? } catch { std.sys.IoError { .. } => fail DotError.Ui { msg: "cannot bind 127.0.0.1" } }
+        },
+    }
+    let port_res: std.Result<u16, std.sys.IoError> = try { .Ok(std.sys.Net.local_port(fd)?) } catch { e => .Err(e) }
+    let actual: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            // A linear fd must be consumed on every exit path.
+            std.sys.Net.close_quiet(move fd)
+            fail DotError.Ui { msg: "cannot read the bound port" }
+        },
+    }
+    let wrote: std.Result<(), std.sys.IoError> = try { .Ok(std.sys.Stdio.write_out("dotmanager ui: http://127.0.0.1:${actual}/\n")?) } catch { e => .Err(e) }
+    match wrote {
+        .Ok(_) => (),
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail DotError.Io { msg: "cannot write to stdout" }
+        },
+    }
+    // serve_on consumes the listener fd from here on.
+    let outcome: std.Result<(), DotError> = try {
+        .Ok(http.serve_on(fd, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?)
+    } catch {
+        std.sys.IoError { .. } => .Err(DotError.Ui { msg: "the server stopped with an I/O error" }),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Err(DotError.Ui { msg: "route conflict in the UI app" }),
+    }
+    // serve_on borrows the listener: once serving ends (however it ends),
+    // the linear fd is the caller's again — close it on every exit path.
+    std.sys.Net.close_quiet(move fd)
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}

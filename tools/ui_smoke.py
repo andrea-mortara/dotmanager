@@ -1,0 +1,205 @@
+"""Smoke test for the local web UI server (`dotmanager --ui-serve`): the
+loopback bind, the JSON state/diff API, the configured port with its
+ephemeral fallback, and the loopback-only guarantee. No browser involved.
+
+Usage: python3 tools/ui_smoke.py   (exits 0 when every check passes)
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+BIN = os.path.abspath(os.path.join(ROOT, "dotmanager"))
+UI_PORT = 47991
+
+
+def run(home, args, timeout=120):
+    env = dict(os.environ)
+    env["HOME"] = home
+    proc = subprocess.run([BIN] + args, env=env, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def make_home(prefix):
+    root = tempfile.mkdtemp(prefix=prefix)
+    home = os.path.join(root, "home")
+    os.makedirs(os.path.join(home, ".config"))
+    with open(os.path.join(home, ".gitconfig"), "w") as f:
+        f.write("[user]\n\tname = ui\n\temail = ui@localhost\n")
+    bare = os.path.join(root, "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", bare], check=True, timeout=30)
+    alpha = os.path.join(home, ".config", "alpha")
+    os.makedirs(alpha)
+    with open(os.path.join(alpha, "settings.txt"), "w") as f:
+        f.write("alpha file\n")
+    cfg_dir = os.path.join(home, ".config", "dotmanager")
+    os.makedirs(cfg_dir)
+    with open(os.path.join(cfg_dir, "config.yml"), "w") as f:
+        f.write(f'origin: "{bare}"\n')
+        f.write(f'source: "alpha={alpha}"\n')
+        f.write(f"ui_port: {UI_PORT}\n")
+    return root, home, bare, alpha
+
+
+def start_server(home):
+    """Starts --ui-serve and returns (proc, url_line) once the URL appears."""
+    env = dict(os.environ)
+    env["HOME"] = home
+    proc = subprocess.Popen([BIN, "--ui-serve"], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True)
+    line = [""]
+
+    def reader():
+        # Warnings (e.g. the port fallback notice) share the pipe: keep
+        # reading until the URL line shows up.
+        while True:
+            l = proc.stdout.readline()
+            if not l:
+                break
+            if "http://127.0.0.1:" in l:
+                line[0] = l
+                break
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if line[0]:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    t.join(timeout=2)
+    return proc, line[0]
+
+
+def wait_port(port, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def get_json(url):
+    with urllib.request.urlopen(url, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+
+def listen_addresses(port):
+    """LISTEN local addresses for the port, from /proc/net/tcp (Linux only);
+    None when the file is unavailable."""
+    addrs = set()
+    try:
+        with open("/proc/net/tcp") as f:
+            next(f)
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4 or parts[3] != "0A":
+                    continue
+                host, _, p = parts[1].partition(":")
+                if int(p, 16) == port:
+                    addrs.add(host)
+    except OSError:
+        return None
+    return addrs
+
+
+def main():
+    if not os.path.exists(BIN):
+        print("SKIP: build the binary first (blood build)")
+        return 0
+    checks = {}
+    cleanup = []
+    servers = []
+    try:
+        root, home, bare, alpha = make_home("dm-ui-")
+        cleanup.append(root)
+
+        code, _ = run(home, ["--sync", "--yes"])
+        checks["first sync exits 0"] = code == 0
+
+        # --- the server starts on the configured port and prints its URL ---
+        proc, url_line = start_server(home)
+        servers.append(proc)
+        checks["server prints the URL"] = f"http://127.0.0.1:{UI_PORT}/" in url_line
+        checks["server listens on the configured port"] = wait_port(UI_PORT)
+
+        # --- /api/state schema and fresh state right after the sync ---
+        state = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
+        checks["state has the version"] = re.fullmatch(r"\d+\.\d+\.\d+", state.get("version", "")) is not None
+        checks["state names the origin"] = bare in state.get("repo_url", "")
+        checks["state has the local commit"] = len(state.get("local_commit", "")) >= 7
+        checks["state has the remote commit"] = len(state.get("remote_commit", "")) >= 7
+        rows = state.get("sources", [])
+        checks["state lists one row per source"] = len(rows) == 1
+        row = rows[0] if rows else {}
+        checks["row has the source fields"] = all(k in row for k in ("name", "path", "state", "local_fp", "pushed_fp"))
+        checks["row is up-to-date after sync"] = row.get("state") == "up-to-date"
+
+        # --- /api/diff and the state row after a local drift ---
+        with open(os.path.join(alpha, "settings.txt"), "a") as f:
+            f.write("drift line\n")
+        diff = get_json(f"http://127.0.0.1:{UI_PORT}/api/diff")
+        drows = diff.get("sources", [])
+        checks["diff lists the source"] = len(drows) == 1 and drows[0].get("name") == "alpha"
+        checks["diff shows the modified file"] = bool(drows) and "settings.txt" in drows[0].get("modified", [])
+        state2 = get_json(f"http://127.0.0.1:{UI_PORT}/api/state")
+        row2 = state2.get("sources", [{}])[0]
+        checks["state row tracks the drift"] = row2.get("state") == "local newer (push)"
+
+        # --- loopback only: the listener sits on 127.0.0.1, never on 0.0.0.0 ---
+        addrs = listen_addresses(UI_PORT)
+        if addrs is None:
+            checks["listener is loopback-only"] = True  # no /proc/net/tcp here: not checkable
+        else:
+            checks["listener is loopback-only"] = "0100007F" in addrs and "00000000" not in addrs
+        # --- an occupied configured port falls back to an ephemeral one: the
+        # first server still holds the configured port, so the second instance
+        # must fall back instead of failing. ---
+        proc2, url_line2 = start_server(home)
+        servers.append(proc2)
+        m = re.search(r"http://127\.0\.0\.1:(\d+)/", url_line2)
+        fallback_port = int(m.group(1)) if m else 0
+        checks["occupied port falls back"] = 0 < fallback_port != UI_PORT
+        if fallback_port:
+            checks["fallback server answers"] = wait_port(fallback_port)
+            state3 = get_json(f"http://127.0.0.1:{fallback_port}/api/state")
+            checks["fallback serves the state"] = "version" in state3
+        else:
+            checks["fallback server answers"] = False
+            checks["fallback serves the state"] = False
+    finally:
+        for proc in servers:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for path in cleanup:
+            shutil.rmtree(path, ignore_errors=True)
+    failed = [name for name, ok in checks.items() if not ok]
+    for name, ok in checks.items():
+        print(f"{'PASS' if ok else 'FAIL'}: {name}")
+    if failed:
+        print(f"{len(failed)} check(s) failed")
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

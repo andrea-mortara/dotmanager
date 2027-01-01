@@ -16,6 +16,8 @@ namespace dotmanager
 pub const DEFAULT_REPO: str = "dotmanager-dotfiles"
 /// Backups kept per source when the config does not say otherwise.
 pub const DEFAULT_KEEP_BACKUPS: u64 = 5
+/// Port the local web UI binds when the config does not say otherwise.
+pub const DEFAULT_UI_PORT: u64 = 47831
 
 /// Every field is optional; `.None` means "fall back to the default".
 pub struct Config {
@@ -29,6 +31,8 @@ pub struct Config {
     pub user: Option<str>,
     /// How many restore backups to keep per source (default 5).
     pub keep_backups: Option<u64>,
+    /// Port the local web UI binds (127.0.0.1 only; default 47831).
+    pub ui_port: Option<u64>,
     /// https token; only read in https mode, never printed, never committed.
     pub token: Option<str>,
     /// Enabled sources as name=path pairs, in selection order.
@@ -46,6 +50,7 @@ pub fn default_config() -> Config {
         origin: .None,
         user: .None,
         keep_backups: .None,
+        ui_port: .None,
         token: .None,
         sources: [],
         excludes: [],
@@ -221,6 +226,12 @@ pub fn parse_config_text(text: str) -> ConfigParse {
                             .Some(v) => cfg.keep_backups = .Some(v),
                             .None => warns.push("keep_backups is not a number: ${val}"),
                         }
+                    } else if key == "ui_port" {
+                        let parsed: Option<u64> = try { .Some(std.num.parse_u64(val)?) } catch { std.Overflow { .. } => .None, std.Malformed { .. } => .None }
+                        match parsed {
+                            .Some(v) => cfg.ui_port = .Some(v),
+                            .None => warns.push("ui_port is not a number: ${val}"),
+                        }
                     } else if key == "token" {
                         if val != "" {
                             cfg.token = .Some(val)
@@ -282,6 +293,21 @@ pub fn resolved_keep_backups(cfg: Config) -> u64 {
     }
 }
 
+/// The port the web UI binds: the configured value when it is a usable TCP
+/// port (above the privileged range, below 65536), the default otherwise.
+/// The second element is the warning the server prints when the configured
+/// value was rejected — a bad port never fails the run.
+pub fn resolved_ui_port(cfg: Config) -> (u64, Option<str>) {
+    match cfg.ui_port {
+        .Some(p) if p > 1023 && p < 65536 => (p, .None),
+        .Some(p) => (
+            DEFAULT_UI_PORT,
+            .Some("ui_port ${p} is not a usable port (1024..65535): using ${DEFAULT_UI_PORT}"),
+        ),
+        .None => (DEFAULT_UI_PORT, .None),
+    }
+}
+
 /// The origin URL to push to: the configured `origin`, or (https mode, user
 /// known) the constructed GitHub URL. `.None` means gh mode should create it.
 pub fn resolved_origin(cfg: Config) -> Option<str> needs { std.sys.Env } fails { DotError } {
@@ -340,6 +366,9 @@ pub fn config_text(cfg: Config) -> str {
     out = "${out}# user builds the origin URL in https mode: https://github.com/<user>/<repo>.git\n"
     out = "${out}user: ${q(match cfg.user { .Some(u) => u, .None => "" })}\n"
     out = "${out}keep_backups: ${resolved_keep_backups(cfg)}\n"
+    out = "${out}# port the local web UI binds (127.0.0.1 only)\n"
+    let (ui_p, _): (u64, Option<str>) = resolved_ui_port(cfg)
+    out = "${out}ui_port: ${ui_p}\n"
     out = "${out}# https token (auth_mode: https); read from DOTMANAGER_TOKEN first.\n"
     out = "${out}token: ${q(match cfg.token { .Some(t) => t, .None => "" })}\n"
     for (name, path) in cfg.sources {
@@ -450,12 +479,26 @@ test "resolved values fill the defaults" {
             origin: .None,
             user: .Some("andrea"),
             keep_backups: .None,
+            ui_port: .None,
             token: .None,
             sources: [],
             excludes: [],
             allows: [],
         }
         assert resolved_origin(cfg2)? == .Some("https://github.com/andrea/dotmanager-dotfiles.git")
+        // The web UI port defaults and validates.
+        let (p, w): (u64, Option<str>) = resolved_ui_port(cfg)
+        assert p == DEFAULT_UI_PORT
+        assert w.is_none()
+        let cfg3: Config = default_config()
+        cfg3.ui_port = .Some(80)
+        let (p2, w2): (u64, Option<str>) = resolved_ui_port(cfg3)
+        assert p2 == DEFAULT_UI_PORT
+        assert w2.is_some()
+        cfg3.ui_port = .Some(47999)
+        let (p3, w3): (u64, Option<str>) = resolved_ui_port(cfg3)
+        assert p3 == 47999
+        assert w3.is_none()
     }
 }
 
@@ -491,6 +534,7 @@ test "config_text round-trips through the parser" {
         origin: .Some("/srv/bare.git"),
         user: .None,
         keep_backups: .Some(9),
+        ui_port: .Some(47999),
         token: .Some("tok"),
         sources: [("mangowm", "~/.config/mango"), ("kitty", "~/x=y")],
         excludes: ["*.bak"],
@@ -501,6 +545,7 @@ test "config_text round-trips through the parser" {
     assert back.auth_mode == .Some("https")
     assert back.origin == .Some("/srv/bare.git")
     assert back.keep_backups == .Some(9)
+    assert back.ui_port == .Some(47999)
     assert back.token == .Some("tok")
     // A path containing '=' must survive the name=path round-trip.
     assert back.sources.len() == 2

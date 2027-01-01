@@ -33,6 +33,8 @@ pub enum DotError {
     Io { msg: str }
     /// A config or flag value was not usable.
     Config { msg: str }
+    /// The local web UI server could not bind or stopped unexpectedly.
+    Ui { msg: str }
 }
 
 /// One line describing the failure for the error printer.
@@ -50,5 +52,6 @@ pub fn err_text(e: DotError) -> str {
         .Cancelled => "cancelled",
         .Io { msg } => "output failed: ${msg}",
         .Config { msg } => "configuration: ${msg}",
+        .Ui { msg } => "web ui: ${msg}",
     }
 }

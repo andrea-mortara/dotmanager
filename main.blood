@@ -41,6 +41,8 @@ pub struct CliFlags {
     pub completion: str,
     /// log: the source whose repo history becomes interactive.
     pub log_src: str,
+    /// --ui-serve: run the local web UI server (hidden until `dotmanager ui`).
+    pub ui_serve: bool,
     /// --source name=path, repeatable; wins over the config.
     pub sources: Vec<(str, str)>,
     /// --origin url-or-path; wins over the config.
@@ -91,6 +93,7 @@ pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
     let doctor: bool = false
     let completion: str = ""
     let log_src: str = ""
+    let ui_serve: bool = false
     let origin: str = ""
     let sources: Vec<(str, str)> = []
     let i: u64 = 0
@@ -164,12 +167,14 @@ pub fn parse_flags(args: Vec<str>) -> std.Result<CliFlags, str> {
             }
             log_src = "${args[i + 1]}"
             i = i + 1
+        } else if a == "--ui-serve" {
+            ui_serve = true
         } else {
             return .Err("unknown flag: ${a}")
         }
         i = i + 1
     }
-    .Ok(CliFlags { status, sync, restore, delete, setup, dry_run, yes, quiet, non_interactive, verbose, update, pull, diff, audit, doctor, completion, log_src, sources, origin })
+    .Ok(CliFlags { status, sync, restore, delete, setup, dry_run, yes, quiet, non_interactive, verbose, update, pull, diff, audit, doctor, completion, log_src, ui_serve, sources, origin })
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +554,7 @@ fn do_delete(move cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs
         origin: cfg.origin,
         user: cfg.user,
         keep_backups: cfg.keep_backups,
+        ui_port: cfg.ui_port,
         token: cfg.token,
         sources: kept_sources,
         excludes: cfg.excludes,
@@ -602,6 +608,7 @@ fn replace_source(cfg: Config, name: str, path: str) -> Config {
         origin: cfg.origin.clone(),
         user: cfg.user.clone(),
         keep_backups: cfg.keep_backups,
+        ui_port: cfg.ui_port,
         token: cfg.token.clone(),
         sources,
         excludes: cfg.excludes.clone(),
@@ -668,7 +675,7 @@ fn warn_sensitive_selections(cfg: Config) needs { std.sys.Stdio } fails { DotErr
     }
 }
 
-fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, dotmanager.TtyProbe, dotmanager.AuthLibc } fails { DotError } {
+fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, http.App, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, dotmanager.TtyProbe, dotmanager.AuthLibc } fails { DotError } {
     let animate: bool = stdout_is_tty() && !flags.quiet && !flags.non_interactive
     // Self-update runs before anything else: no config, no clone, no wizard —
     // it only needs the checkout this binary came from.
@@ -707,6 +714,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
             origin: .Some(expand_home(flags.origin)?),
             user: base.user,
             keep_backups: base.keep_backups,
+            ui_port: base.ui_port,
             token: base.token,
             sources: base.sources,
             excludes: base.excludes,
@@ -716,6 +724,13 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         base
     }
     let cfg: Config = apply_sources(with_origin, flags.sources)
+    // The local web UI server: loopback-only, reads the same config the CLI
+    // uses, never prompts. The hidden flag is what the smoke suite drives;
+    // the `ui` command (browser opening, link fallback) comes later.
+    if flags.ui_serve {
+        serve_ui(cfg)?
+        return 0
+    }
     // audit reviews before the wizard or any push happens.
     if flags.audit {
         do_audit(cfg)?
@@ -753,7 +768,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         if repo_has_content(repo) {
             out("the repo already has content\n")?
             if ask_restore_offer() {
-                let offer_flags: CliFlags = CliFlags { status: false, sync: false, restore: false, delete: false, setup: false, dry_run: false, yes: true, quiet: flags.quiet, non_interactive: false, verbose: flags.verbose, update: false, pull: false, diff: false, audit: false, doctor: false, completion: "", log_src: "", sources: [], origin: "" }
+                let offer_flags: CliFlags = CliFlags { status: false, sync: false, restore: false, delete: false, setup: false, dry_run: false, yes: true, quiet: flags.quiet, non_interactive: false, verbose: flags.verbose, update: false, pull: false, diff: false, audit: false, doctor: false, completion: "", log_src: "", ui_serve: false, sources: [], origin: "" }
                 do_restore(done, repo, offer_flags, animate)?
             }
         }
@@ -812,6 +827,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                             yes: true, quiet: flags.quiet, non_interactive: flags.non_interactive,
                             verbose: flags.verbose, update: false, pull: false, diff: false,
                             audit: false, doctor: false, completion: "", log_src: "",
+                            ui_serve: flags.ui_serve,
                             sources: flags.sources.clone(), origin: "${flags.origin}",
                         }, animate)?
                     }
@@ -842,6 +858,7 @@ fn main_inner(flags: CliFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
                                 yes: true, quiet: flags.quiet, non_interactive: flags.non_interactive,
                                 verbose: flags.verbose, update: false, pull: false, diff: false,
                                 audit: false, doctor: false, completion: "", log_src: "",
+                                ui_serve: flags.ui_serve,
                                 sources: flags.sources.clone(), origin: "${flags.origin}",
                             }, animate)?
                         }
@@ -874,6 +891,7 @@ fn replace_all_sources(move cfg: Config, move sources: Vec<(str, str)>) -> Confi
         origin: cfg.origin.clone(),
         user: cfg.user.clone(),
         keep_backups: cfg.keep_backups,
+        ui_port: cfg.ui_port,
         token: cfg.token.clone(),
         sources,
         excludes: cfg.excludes.clone(),
@@ -888,6 +906,9 @@ pub fn main() -> u8 {
         std.sys.SystemStdio,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        DotUiApp,
         std.os.Libc,
         std.os.ExitCleanup,
         terminal.HostSys,
@@ -983,6 +1004,7 @@ test "replace_source keeps the other settings" {
         origin: .None,
         user: .None,
         keep_backups: .Some(3),
+        ui_port: .None,
         token: .None,
         sources: [("a", "/a"), ("b", "/b")],
         excludes: [],
