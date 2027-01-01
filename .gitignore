@@ -2,4 +2,4 @@
 dotmanager
 # agent scratch and the working spec stay local
 .qwen/
-INSTRUCTIONS.md
+INSTRUCTIONS.md__pycache__/
