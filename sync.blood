@@ -612,6 +612,52 @@ fn copy_one(src: str, dst: str) needs { std.sys.Fs } fails { DotError } {
     let _: u64 = try { std.sys.Fs.copy_file(real, dst)? } catch { _ => fail DotError.CopyFailed { msg: "cannot copy ${dst}" } }
 }
 
+/// Per-file comparison of two trees: added (left only), removed (right only),
+/// modified (same relative path, different hash). Both scans arrive sorted by
+/// relative path, so the merge is linear.
+pub struct TreeDiff {
+    pub added: Vec<str>,
+    pub removed: Vec<str>,
+    pub modified: Vec<str>,
+}
+
+/// The diff between a local tree and the repo working tree of one source. A
+/// missing side scans as empty: no repo folder means every local file is
+/// added, no local tree means everything in the repo is removed.
+pub fn diff_trees(left_root: str, right_root: str, deny: [str], allow: [str]) -> TreeDiff needs { std.sys.Fs } fails { DotError } {
+    let left_outcome: std.Result<TreeScan, DotError> = try { .Ok(scan_tree(left_root, deny, allow)?) } catch { e => .Err(e) }
+    let left: TreeScan = match left_outcome {
+        .Ok(s) => s,
+        .Err(_) => TreeScan { files: [], skipped: [], oversized: [] },
+    }
+    let right_outcome: std.Result<TreeScan, DotError> = try { .Ok(scan_tree(right_root, deny, allow)?) } catch { e => .Err(e) }
+    let right: TreeScan = match right_outcome {
+        .Ok(s) => s,
+        .Err(_) => TreeScan { files: [], skipped: [], oversized: [] },
+    }
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let modified: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.files.len() || j < right.files.len() {
+        if i < left.files.len() && (j >= right.files.len() || left.files[i].rel < right.files[j].rel) {
+            added.push("${left.files[i].rel}")
+            i = i + 1
+        } else if j < right.files.len() && (i >= left.files.len() || right.files[j].rel < left.files[i].rel) {
+            removed.push("${right.files[j].rel}")
+            j = j + 1
+        } else {
+            if left.files[i].hash != right.files[j].hash {
+                modified.push("${left.files[i].rel}")
+            }
+            i = i + 1
+            j = j + 1
+        }
+    }
+    TreeDiff { added, removed, modified }
+}
+
 /// What one sync_into run did.
 pub struct SyncReport {
     pub copied: u64,
@@ -711,7 +757,7 @@ pub fn move_to_backup(local: str, name: str, stamp: str) -> Option<str> needs { 
     }
     let bdir: str = backups_dir()?
     try { std.sys.Fs.make_dir_all(bdir)? } catch { _ => fail DotError.RestoreFailed { msg: "cannot create ${bdir}" } }
-    let dst: str = "${bdir}/${name}-${stamp}"
+    let dst: str = unique_backup_dst(bdir, name, stamp)
     let from: Vec<u8> = std.bytes.of_str(local)
     let to: Vec<u8> = std.bytes.of_str(dst)
     try { std.os.rename_bytes(from.view_of(), to.view_of())? } catch { _ => fail DotError.RestoreFailed { msg: "cannot move ${local} to the backups dir" } }
@@ -961,6 +1007,33 @@ test "move_to_backup relocates the folder and prune keeps the newest" {
                 }
             }
             assert count == 1
+        }
+    }
+}
+
+test "two restores in the same second get distinct backup names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.os.Libc } {
+        let tmp: std.test.TempDir = std.test.TempDir.new()?
+        let base: str = tmp.keep()
+        let home: str = "${base}/home"
+        let cfg: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "${home}")])?
+        provide { std.sys.Env.Fixed(cfg) } {
+            let local: str = "${home}/.config/mango"
+            std.sys.Fs.make_dir_all(local)?
+            std.sys.Fs.write("${local}/config", std.bytes.of_str("x"))?
+            let b1: Option<str> = move_to_backup(local, "mangowm", "20270101-120000")?
+            assert b1.is_some()
+            // A second restore in the same second would collide on the plain
+            // stamp name; the suffix keeps both backups.
+            std.sys.Fs.make_dir_all(local)?
+            std.sys.Fs.write("${local}/config", std.bytes.of_str("y"))?
+            let b2: Option<str> = move_to_backup(local, "mangowm", "20270101-120000")?
+            assert b2.is_some()
+            let s1: str = b1 ?? ""
+            let s2: str = b2 ?? ""
+            assert s1 != s2
+            assert std.sys.Fs.exists("${s1}/config")?
+            assert std.sys.Fs.exists("${s2}/config")?
         }
     }
 }

@@ -483,6 +483,22 @@ pub fn now_rfc3339() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(ts)
 }
 
+/// Backup target name guaranteed not to collide: two restores landing in the
+/// same second would otherwise fight over one folder name, so the second and
+/// later ones get a numeric suffix.
+pub fn unique_backup_dst(bdir: str, name: str, stamp: str) -> str needs { std.sys.Fs } {
+    let base: str = "${bdir}/${name}-${stamp}"
+    let taken: bool = try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }
+    let cand: str = "${base}"
+    let i: u64 = 2
+    while taken {
+        cand = "${base}-${i}"
+        taken = try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }
+        i = i + 1
+    }
+    return cand
+}
+
 /// Local wall clock as a sortable backup stamp: 20270101-153045.
 pub fn now_stamp() -> str needs { std.sys.Clock } {
     let ts: std.time.Timestamp = std.sys.Clock.wall()

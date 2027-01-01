@@ -24,7 +24,19 @@ flow. No daemon, no database: a folder, a git repo and a manifest.
   `up-to-date`, `local newer (push)`, `remote newer (pull)`, `both changed`, `new (push)`.
 - **Push offer**: a plain run ends by asking `push updates now? [y/N]` whenever something is
   waiting — `--sync` stays for scripted use, `--yes` answers for you, `--non-interactive` and
-  `--status` skip the question.
+  `--status` skip the question. **Pull offer**: its mirror image when the remote moved ahead —
+  `pull updates now? [y/N]`; `dotmanager pull` is the explicit alias of `--restore`.
+- **Diff preview** (`--diff`): every file a sync would change, per source — added (`+`), modified
+  (`~`), removed (`-`) — before anything is touched. Colored on a terminal, plain when piped.
+- **Doctor** (`dotmanager doctor`): one honest line per dependency and piece of the setup — git, gh,
+  blood, config, each source folder, the clone, origin reachability, sync state, the PATH symlink.
+  Warnings never fail the run; exit code 1 only for hard failures.
+- **Audit** (`dotmanager audit`): what stays local and what looks risky — every deny-hidden path by
+  name, plus files whose content matches a known secret shape (private keys, OpenAI-style, GitHub,
+  AWS, Slack, Google tokens). Matched content is never printed, only the file and the label.
+- **Time travel** (`dotmanager log SOURCE`): the repo's commits for a source, newest first by date;
+  pick one and restore any single file from it — the current copy is backed up first.
+- **Completions** (`dotmanager completion bash|zsh`): tab-complete actions, flags and source names.
 - **Delete** removes a source from the repo (`git rm -r` + manifest update + commit + push), never
   touches the local folder.
 
@@ -38,13 +50,18 @@ sudo pacman -S git
 paru -S blood-lang        # or: yay -S blood-lang
 git clone https://github.com/andrea-mortara/dotmanager.git
 cd dotmanager
-blood build               # produces ./dotmanager
-./dotmanager              # first run: the wizard
+./install.sh              # builds, links ~/.local/bin, installs completions
+dotmanager                # first run: the wizard
 ```
+
+`install.sh` is idempotent — run it again after pulling new versions. It checks the dependencies,
+builds, symlinks `~/.local/bin/dotmanager` at the checkout (so rebuilds are picked up automatically),
+and appends the completion lines to `~/.bashrc` and `~/.zshrc` once each.
 
 ## Put it on your PATH
 
-To run `dotmanager` from any terminal, symlink the built binary into `~/.local/bin`:
+`./install.sh` does all of this (symlink included) — the manual steps below are if you prefer to do
+it yourself. To run `dotmanager` from any terminal, symlink the built binary into `~/.local/bin`:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -75,7 +92,7 @@ up to date. Since the symlink follows the rebuilt binary, no reinstall is needed
 ## Usage
 
 ```
-dotmanager [--status|--sync|--restore|--delete] [options]
+dotmanager [update|pull|log SOURCE|doctor|completion SHELL] [--status|--sync|--restore|--delete] [options]
 
   --status            show the status table only
   --sync              push local folders to the repo
@@ -83,7 +100,14 @@ dotmanager [--status|--sync|--restore|--delete] [options]
   --delete            remove sources from the repo (asks before each)
   --setup             re-run the first-run wizard with the saved config
   update              update this checkout from its public repo and rebuild
+  pull                alias of --restore
+  log SOURCE          list the repo's commits for SOURCE, newest first, and
+                      restore any file from any of them
+  doctor              report the environment (git, gh, blood, config, repo)
+  completion SHELL    print a bash or zsh completion script
   --dry-run           plan only; change nothing
+  --diff              per-file added/modified/removed preview
+  --audit             deny-hidden paths and potential secrets, before pushing
   --yes, -y           confirm every prompt
   --quiet, -q         no spinner animation
   --verbose, -v       list every denied path instead of a one-line summary
@@ -92,6 +116,8 @@ dotmanager [--status|--sync|--restore|--delete] [options]
   --origin URL_OR_PATH push to this origin instead of creating one
                       (a local bare repo works — that is how the tests run
                       without GitHub)
+  -h, --help          this text
+  --version           version and exit
 ```
 
 ## Configuration
@@ -162,9 +188,10 @@ Only `git` and `gh`, checked at startup with an install hint (`sudo pacman -S gi
 
 ```sh
 blood check                        # lint + typecheck
-blood test                        # 42 unit tests
+blood test                        # 43 unit tests
 python3 tools/smoke.py             # 12-phase integration test, no GitHub needed
 python3 tools/https_smoke.py       # https auth chain test (local 401 server)
+python3 tools/features_smoke.py    # doctor/audit/diff/pull/log/completion test
 python3 tools/render_screenshots.py  # re-render docs/screenshots/*.png
 python3 tools/update_smoke.py        # `dotmanager update` self-test, no GitHub needed
 ```

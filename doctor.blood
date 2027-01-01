@@ -1,0 +1,187 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// doctor: an honest report about the machine and the setup
+// ---------------------------------------------------------------------------
+
+fn doc_line(level: str, name: str, detail: str) needs { std.sys.Stdio } fails { DotError } {
+    out("${level} ${name} — ${detail}\n")?
+    return
+}
+
+/// Checks everything dotmanager leans on and prints one line per check.
+/// Exit code 1 when a hard dependency is missing (git) or the config is
+/// broken; warnings never fail the run.
+pub fn do_doctor(cfg: Option<Config>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { DotError } {
+    let bad: u64 = 0
+    // git — the one hard dependency.
+    let g: ToolResult = run_tool("git", ["--version"], "", "", false)
+    if tool_ok(g) {
+        doc_line("${col_green()}ok${esc_reset()}", "git", "${first_line(g.stdout)}")?
+    } else {
+        bad = bad + 1
+        doc_line("${col_red()}FAIL${esc_reset()}", "git", "not on PATH: sudo pacman -S git")?
+    }
+    // gh only when dotmanager would actually need it.
+    let gh_needed_now: bool = match cfg {
+        .Some(c) => match resolved_origin(c)? {
+            .Some(_) => false,
+            .None => resolved_auth_mode(c) == "gh",
+        },
+        .None => false,
+    }
+    if !gh_needed_now {
+        doc_line("${col_muted()}ok${esc_reset()}", "gh", match cfg {
+            .None => "not checked yet; no config",
+            .Some(_) => "not needed (origin configured, or https mode)",
+        })?
+    } else {
+        let a: ToolResult = run_tool("gh", ["auth", "status"], "", "", false)
+        if tool_ok(a) {
+            doc_line("${col_green()}ok${esc_reset()}", "gh", "authenticated")?
+        } else {
+            bad = bad + 1
+            doc_line("${col_red()}FAIL${esc_reset()}", "gh", "run `gh auth login` (plus `gh auth setup-git` for https pushes)")?
+        }
+    }
+    // blood: only `update` and rebuilds need it.
+    let b: ToolResult = run_tool("blood", ["--version"], "", "", false)
+    if tool_ok(b) {
+        doc_line("${col_green()}ok${esc_reset()}", "blood", "${first_line(b.stdout)}")?
+    } else {
+        doc_line("${col_muted()}WARN${esc_reset()}", "blood", "not on PATH: `dotmanager update` needs it (AUR: blood-lang)")?
+    }
+    // config and its sources
+    match cfg {
+        .None => doc_line("${col_muted()}WARN${esc_reset()}", "config", "no config yet: run dotmanager to start the wizard")?,
+        .Some(c) => {
+            doc_line("${col_green()}ok${esc_reset()}", "config", "${c.sources.len()} source(s)")?
+            for (name, path) in c.sources {
+                let local: str = expand_home(path)?
+                let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+                if !exists {
+                    doc_line("${col_muted()}WARN${esc_reset()}", "source ${name}", "${local} does not exist")?
+                }
+            }
+        },
+    }
+    // clone, then the origin it would talk to
+    let rdir: str = repo_dir()?
+    let has_clone: bool = try { std.sys.Fs.exists("${rdir}/.git")? } catch { std.sys.IoError { .. } => false }
+    if !has_clone {
+        doc_line("${col_muted()}WARN${esc_reset()}", "clone", "no clone yet: dotmanager --sync creates it")?
+    } else {
+        doc_line("${col_green()}ok${esc_reset()}", "clone", rdir)?
+        let ls: ToolResult = run_tool("git", ["ls-remote", "origin", "HEAD"], rdir, "", false)
+        if tool_ok(ls) {
+            doc_line("${col_green()}ok${esc_reset()}", "origin", "reachable")?
+        } else {
+            doc_line("${col_muted()}WARN${esc_reset()}", "origin", "unreachable right now: ${first_line(ls.stderr)}")?
+        }
+    }
+    // sync state
+    let sp: str = state_path()?
+    let has_state: bool = try { std.sys.Fs.exists(sp)? } catch { std.sys.IoError { .. } => false }
+    doc_line(if has_state { "${col_green()}ok${esc_reset()}" } else { "${col_muted()}WARN${esc_reset()}" }, "state", if has_state { "sync state present" } else { "no sync state yet" })?
+    // the ~/.local/bin symlink that makes `dotmanager` a command
+    let home_dir: str = home()?
+    let link: str = "${home_dir}/.local/bin/dotmanager"
+    let exe: str = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { _ => "" }
+    let on_path: bool = false
+    if exe != "" {
+        let target: str = try { std.sys.Fs.read_link(link)? } catch { std.sys.IoError { .. } => "" }
+        on_path = target == exe
+    }
+    doc_line(if on_path { "${col_green()}ok${esc_reset()}" } else { "${col_muted()}WARN${esc_reset()}" }, "path", if on_path { "~/.local/bin/dotmanager points at this binary" } else { "symlink missing: run install.sh or `ln -s` into ~/.local/bin" })?
+    if bad > 0 {
+        return 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// audit: what stays local, and what looks like a secret
+// ---------------------------------------------------------------------------
+
+/// Files at least this big are not read for content scanning: the transcripts
+/// of a live editor are huge and hold no value worth minutes of scanning.
+pub const AUDIT_SKIP_BYTES: u64 = 1_000_000
+
+/// The shapes worth a second look, each reported by label. The audit never
+/// prints matched content — only the file and the label.
+fn check_secret_shapes(text: str, rel: str) needs { std.sys.Stdio } fails { DotError } {
+    if std.text.find_sub_in(text, 0, text.len(), "PRIVATE KEY-----") is .Some(_) {
+        out("  possible secret: ${rel} [private key]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "sk-") is .Some(_) {
+        out("  possible secret: ${rel} [openai-style key]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "AKIA") is .Some(_) {
+        out("  possible secret: ${rel} [aws access key]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "ghp_") is .Some(_) {
+        out("  possible secret: ${rel} [github token]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "github_pat_") is .Some(_) {
+        out("  possible secret: ${rel} [github fine-grained token]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "xox") is .Some(_) {
+        out("  possible secret: ${rel} [slack token]\n")?
+    }
+    if std.text.find_sub_in(text, 0, text.len(), "AIza") is .Some(_) {
+        out("  possible secret: ${rel} [google api key]\n")?
+    }
+    return
+}
+
+/// Reviews every configured source: the paths the deny list keeps local, and
+/// the files whose content matches a secret shape. Nothing is printed about
+/// the matched content itself.
+pub fn do_audit(cfg: Config) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
+    let deny: Vec<str> = deny_list(cfg)
+    out("dotmanager audit — what stays local, and shapes that look like secrets\n")?
+    for (name, path) in cfg.sources {
+        let local: str = expand_home(path)?
+        let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            out("audit ${name}: ${local} does not exist\n")?
+            continue
+        }
+        let scan: TreeScan = scan_tree(local, deny, cfg.allows)?
+        out("audit ${name}: ${scan.files.len()} file(s) checked, ${scan.skipped.len()} hidden by the deny list\n")?
+        for sk in scan.skipped {
+            out("  hidden (deny list): ${sk}\n")?
+        }
+        let big: u64 = 0
+        for f in scan.files {
+            let full: str = "${local}/${f.rel}"
+            let st_out: std.Result<std.sys.Stat, std.sys.IoError> = try { .Ok(std.sys.Fs.stat(full)?) } catch { _ => .Err(std.sys.IoError { kind: .NotFound, path: "${full}" }) }
+            match st_out {
+                .Err(_) => (),
+                .Ok(st) => {
+                    if st.len >= AUDIT_SKIP_BYTES {
+                        big = big + 1
+                    } else {
+                        let bytes_out: std.Result<Vec<u8>, std.sys.IoError> = try { .Ok(std.sys.Fs.read(full)?) } catch { e => .Err(e) }
+                        match bytes_out {
+                            .Err(_) => (),
+                            .Ok(bytes) => {
+                                let text_out: std.Result<str, std.Malformed> = try { .Ok(std.bytes.to_str(bytes.view_of())?) } catch { e => .Err(e) }
+                                match text_out {
+                                    .Err(_) => (),
+                                    .Ok(text) => {
+                                        check_secret_shapes(text, f.rel)?
+                                    },
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+        if big > 0 {
+            out("  not content-scanned (>= 1 MB): ${big} file(s)\n")?
+        }
+    }
+    return
+}

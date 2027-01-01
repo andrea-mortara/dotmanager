@@ -1,0 +1,112 @@
+namespace dotmanager
+
+// ---------------------------------------------------------------------------
+// log: the repo's history per source, and single-file time travel
+// ---------------------------------------------------------------------------
+
+/// Lists the commits touching one source, newest first, then offers to
+/// restore any file from any of them: number to pick a commit, then the
+/// path inside the source. Empty answer quits; the loop comes back.
+pub fn do_log(cfg: Config, repo: Repo, source: str, yes: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DotError } {
+    let local_root: str = ""
+    let found: bool = false
+    for (n, p) in cfg.sources {
+        if n == source {
+            local_root = expand_home(p)?
+            found = true
+        }
+    }
+    if !found {
+        fail DotError.Config { msg: "no source named ${source} in the config" }
+    }
+    let reader: std.io.StdinLineReader = std.io.StdinLineReader.new(std.io.Options {})
+    let quit: bool = false
+    while !quit {
+        let log: ToolResult = run_tool("git", ["log", "--date=short", "--format=%h %ad %s", "--", "${source}"], repo.dir, "", false)
+        if !tool_ok(log) {
+            fail DotError.Git { msg: "git log failed: ${first_line(log.stderr)}" }
+        }
+        let commits: Vec<str> = []
+        for l in log.stdout.lines() {
+            commits.push("${l}")
+        }
+        if commits.len() == 0 {
+            out("no commits touch ${source}\n")?
+            return
+        }
+        out("commits touching ${source} (newest first):\n")?
+        let i: u64 = 0
+        while i < commits.len() {
+            out("  ${i + 1}) ${commits[i]}\n")?
+            i = i + 1
+        }
+        let answer: Option<str> = ask_line("number to restore a file from (empty quits): ", mut reader)
+        match answer {
+            .None => return,
+            .Some(a) => {
+                let number: u64 = parse_count(a)
+                if number == 0 || number > commits.len() {
+                    out("not a number in this list\n")?
+                    continue
+                }
+                let line: str = "${commits[number - 1]}"
+                let short: str = match std.text.find_sub_in(line, 0, line.len(), " ") {
+                    .Some(ix) => "${line[0..ix]}",
+                    .None => "${line}",
+                }
+                let path_answer: Option<str> = ask_line("path within ${source} to restore: ", mut reader)
+                match path_answer {
+                    .None => return,
+                    .Some(path) => {
+                        if path == "" {
+                            out("no path given\n")?
+                            continue
+                        }
+                        let go: bool = yes
+                        if !go {
+                            let ok_answer: Option<str> = ask_line("restore ${source}/${path} from ${short}? [y/N]: ", mut reader)
+                            match ok_answer {
+                                .Some(o) => {
+                                    if o == "y" || o == "Y" || o == "yes" {
+                                        go = true
+                                    }
+                                },
+                                .None => return,
+                            }
+                        }
+                        if go {
+                            restore_file_at(repo, source, path, short, local_root)?
+                        } else {
+                            out("skipped\n")?
+                        }
+                    },
+                }
+            },
+        }
+    }
+    return
+}
+
+/// Writes one file back the way it was at `hash`, backing the current copy
+/// up into the backups dir first when there is one.
+fn restore_file_at(repo: Repo, source: str, rel: str, hash: str, local_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DotError } {
+    let show: ToolResult = run_tool("git", ["show", "${hash}:${source}/${rel}"], repo.dir, "", false)
+    if !tool_ok(show) {
+        fail DotError.Git { msg: "cannot read ${source}/${rel} at ${hash}: ${first_line(show.stderr)}" }
+    }
+    let local: str = "${local_root}/${rel}"
+    let exists: bool = try { std.sys.Fs.exists(local)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let stamp: str = now_stamp()
+        let stamp_dir: str = unique_backup_dst(backups_dir()?, source, stamp)
+        try { std.sys.Fs.make_dir_all(stamp_dir)? } catch { _ => fail DotError.RestoreFailed { msg: "cannot create ${stamp_dir}" } }
+        let from: Vec<u8> = std.bytes.of_str(local)
+        let to: Vec<u8> = std.bytes.of_str("${stamp_dir}/${rel}")
+        try { std.os.rename_bytes(from.view_of(), to.view_of())? } catch { _ => fail DotError.RestoreFailed { msg: "cannot back up ${local}" } }
+        out("backed up to ${stamp_dir}/${rel}\n")?
+    }
+    try { ensure_parent("${local}")? } catch { _ => fail DotError.RestoreFailed { msg: "cannot create the folder of ${local}" } }
+    try { std.sys.Fs.write(local, std.bytes.of_str(show.stdout))? } catch { _ => fail DotError.RestoreFailed { msg: "cannot write ${local}" } }
+    out("restored ${source}/${rel} from ${hash}\n")?
+    return
+}
