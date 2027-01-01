@@ -42,6 +42,25 @@ blood build               # produces ./dotmanager
 ./dotmanager              # first run: the wizard
 ```
 
+## Put it on your PATH
+
+To run `dotmanager` from any terminal, symlink the built binary into `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/dotmanager" ~/.local/bin/dotmanager
+```
+
+`~/.local/bin` is already on `PATH` on a standard Arch setup; if yours is not, add this to your
+shell rc (`~/.zshrc` / `~/.bashrc`):
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The symlink follows every `blood build`, so rebuilds are picked up automatically — do not copy the
+binary into `~/.local/bin`, the copy would go stale.
+
 Rebuilding from your own repo afterwards: point `dotmanager` at it (the wizard's "restore all now"
 offer does it in one flow), or run `dotmanager --restore --yes`.
 
