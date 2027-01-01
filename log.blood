@@ -62,6 +62,12 @@ pub fn do_log(cfg: Config, repo: Repo, source: str, yes: bool) needs { std.sys.F
                             out("no path given\n")?
                             continue
                         }
+                        // The path becomes a local write target: never let it
+                        // climb out of the source folder.
+                        if std.text.find_sub_in(path, 0, path.len(), "..") is .Some(_) || std.text.find_sub_in(path, 0, path.len(), "/") is .Some(0) {
+                            out("path must stay inside ${source}\n")?
+                            continue
+                        }
                         let go: bool = yes
                         if !go {
                             let ok_answer: Option<str> = ask_line("restore ${source}/${path} from ${short}? [y/N]: ", mut reader)

@@ -715,6 +715,12 @@ fn random_uuid() -> str needs { std.sys.Fs } {
     return "${txt}".trim()
 }
 
+/// Flattens line breaks: the job file is line-based, so a value carrying a
+/// newline (a git message can) would corrupt every record after it.
+fn one_line(s: str) -> str {
+    return std.text.join(std.text.split(s, "\n"), " ")
+}
+
 /// The job file text: fixed keys first, then the plans and the log lines.
 fn job_text(job: UiJob) -> str {
     let lines: Vec<str> = []
@@ -724,7 +730,7 @@ fn job_text(job: UiJob) -> str {
     lines.push("total=${job.total}")
     lines.push("done=${job.done}")
     lines.push("phase=${job.phase}")
-    lines.push("err=${job.err}")
+    lines.push("err=${one_line(job.err)}")
     for row in job.all {
         lines.push("all=${row.name}|${row.path}|${row.fp}")
     }
@@ -732,7 +738,7 @@ fn job_text(job: UiJob) -> str {
         lines.push("plan=${row.name}|${row.path}|${row.fp}")
     }
     for l in job.log {
-        lines.push("log=${l}")
+        lines.push("log=${one_line(l)}")
     }
     return std.text.join(lines, "\n")
 }
@@ -914,6 +920,11 @@ fn pull_job_handler(id: str, token: str) -> http.Response needs { std.sys.Fs, st
 }
 
 fn job_route(id: str, token: str, kind: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    // The id names a file under the jobs dir: never let a URL carry a path
+    // component through it, however harmless the read looks.
+    if id.len() == 0 || id.len() > 64 || std.text.find_sub_in(id, 0, id.len(), "/") is .Some(_) || std.text.find_sub_in(id, 0, id.len(), "\\") is .Some(_) || std.text.find_sub_in(id, 0, id.len(), "..") is .Some(_) {
+        return plain_error_page("job sconosciuto o già mostrato")
+    }
     let job_opt: Option<UiJob> = load_job(id)
     match job_opt {
         .None => plain_error_page("job sconosciuto o già mostrato"),
@@ -1196,6 +1207,10 @@ fn name_ok(name: str) -> bool {
     if std.text.find_sub_in(name, 0, name.len(), "..") is .Some(_) {
         return false
     }
+    // A newline would break the line-based config file as much as a slash.
+    if std.text.find_sub_in(name, 0, name.len(), "\n") is .Some(_) {
+        return false
+    }
     return true
 }
 
@@ -1366,6 +1381,11 @@ fn sources_add_handler(req: http.Request) -> http.Response needs { std.sys.Fs, s
     }
     if !name_ok(name) {
         return form_error_page("il nome non può contenere '/', '\\' né '..'")
+    }
+    // The path lands on one line of the config file: a newline would corrupt
+    // every setting after it.
+    if std.text.find_sub_in(path, 0, path.len(), "\n") is .Some(_) {
+        return form_error_page("il percorso non può contenere a capo")
     }
     let built: std.Result<http.Response, DotError> = try { .Ok(sources_add_response(name, path)?) } catch { e => .Err(e) }
     match built {
