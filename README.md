@@ -134,8 +134,8 @@ Only `git` and `gh`, checked at startup with an install hint (`sudo pacman -S gi
 
 ```sh
 blood check                        # lint + typecheck
-blood test                        # 40 unit tests
-python3 tools/smoke.py             # 8-phase integration test, no GitHub needed
+blood test                        # 42 unit tests
+python3 tools/smoke.py             # 12-phase integration test, no GitHub needed
 python3 tools/https_smoke.py       # https auth chain test (local 401 server)
 python3 tools/render_screenshots.py  # re-render docs/screenshots/*.png
 ```
