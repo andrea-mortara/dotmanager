@@ -1045,7 +1045,7 @@ fn job_step_run(mut job: UiJob) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, 
     } else {
         let touched: Vec<(str, SourceState)> = []
         for row in job.plan {
-            let fp: str = folder_fingerprint("${rdir}/${row.name}", DEFAULT_DENY, [])?
+            let fp: str = folder_fingerprint("${rdir}/${row.name}", deny_list(cfg), [])?
             touched.push(("${row.name}", SourceState { local_fp: "${fp}", remote_fp: "${fp}", synced_at: "${now_s}" }))
         }
         if touched.len() > 0 {

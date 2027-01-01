@@ -230,11 +230,14 @@ fn remote_fingerprint(repo: Repo, name: str, deny: [str], allow: [str]) -> str n
 fn print_status(cfg: Config, repo: Repo, state: StateFile, color: bool) -> Vec<(str, SyncState)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { DotError } {
     out("dotmanager status — repo: ${repo.url}\n")?
     out("${pad_right("source", 12)}${pad_right("local", 9)}${pad_right("pushed", 9)} state\n")?
+    // The same deny list as the sync: the status must agree with what the
+    // push wrote, or excludes in the config would never quiet a source.
+    let deny: Vec<str> = deny_list(cfg)
     let rows: Vec<(str, SyncState)> = []
     for (name, path) in cfg.sources {
         let local: str = expand_home(path)?
-        let local_fp: str = folder_fingerprint(local, DEFAULT_DENY, cfg.allows)?
-        let remote_fp: str = remote_fingerprint(repo, name, DEFAULT_DENY, cfg.allows)?
+        let local_fp: str = folder_fingerprint(local, deny, cfg.allows)?
+        let remote_fp: str = remote_fingerprint(repo, name, deny, cfg.allows)?
         let prev: Option<SourceState> = state_of_name(state, name)
         let pushed: str = match prev { .Some(p) => p.remote_fp, .None => "" }
         let st: SyncState = sync_state_of(local_fp, remote_fp, prev)
@@ -513,7 +516,7 @@ pub fn restore_source(cfg: Config, name: str, stamp: str, now_s: str, keep: u64)
             let backup: Option<str> = move_to_backup(local, name, stamp)?
             let copied: u64 = restore_into("${rdir}/${name}", local)?
             prune_backups(name, keep)?
-            let fp: str = folder_fingerprint("${rdir}/${name}", DEFAULT_DENY, [])?
+            let fp: str = folder_fingerprint("${rdir}/${name}", deny_list(cfg), [])?
             .Some(RestoreDone {
                 name: "${name}",
                 local,
@@ -580,7 +583,7 @@ fn do_delete(move cfg: Config, repo: Repo, flags: CliFlags, animate: bool) needs
     let manifest: Vec<(str, ManifestEntry)> = []
     for name in survivors {
         let name_c: str = "${name}"
-        let fp: str = remote_fingerprint(repo, name, DEFAULT_DENY, [])?
+        let fp: str = remote_fingerprint(repo, name, deny_list(cfg), [])?
         manifest.push((name_c, ManifestEntry { fingerprint: fp, synced_at: "${now_s}", commit: "${head_commit(repo.dir, false)}" }))
     }
     write_manifest(repo, manifest)?
